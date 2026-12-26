@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { useExpressionResolveCtx } from '@/features/workflows/canvas/experimental/composables/useExpressionResolveCtx';
 import {
-	type ContextMenuAction,
-	useContextMenuItems,
-} from '@/features/shared/contextMenu/composables/useContextMenuItems';
-import { ExpressionLocalResolveContextSymbol } from '@/constants';
+	type CanvasMenuAction,
+	useCanvasMenuItems,
+} from '@/features/workflows/canvas/composables/useCanvasMenuItems';
+import { ExpressionLocalResolveContextSymbol } from '@/app/constants';
 import { type INodeUi } from '@/Interface';
 import { computed, provide, ref, watch } from 'vue';
 import ExperimentalCanvasNodeSettings from './ExperimentalCanvasNodeSettings.vue';
-import { useNDVStore } from '@/features/ndv/shared/ndv.store';
+import { injectNDVStore } from '@/features/ndv/shared/ndv.store';
 
 import { N8nButton, N8nKeyboardShortcut, N8nText } from '@n8n/design-system';
 const { node, nodeIds, isReadOnly } = defineProps<{
@@ -20,12 +20,12 @@ const { node, nodeIds, isReadOnly } = defineProps<{
 
 const emit = defineEmits<{
 	openNdv: [];
-	contextMenuAction: [ContextMenuAction, nodeIds: string[]];
+	canvasMenuAction: [CanvasMenuAction, nodeIds: string[]];
 }>();
 
 const expressionResolveCtx = useExpressionResolveCtx(computed(() => node));
-const contextMenuItems = useContextMenuItems(computed(() => nodeIds));
-const ndvStore = useNDVStore();
+const canvasMenuItems = useCanvasMenuItems(computed(() => nodeIds));
+const ndvStore = injectNDVStore();
 
 const ndvCloseTimes = ref(0);
 
@@ -34,7 +34,7 @@ const nodeSettingsViewKey = computed(() => [node.id, ndvCloseTimes.value].join('
 
 // Track closing NDV
 watch(
-	() => ndvStore.activeNodeName,
+	() => ndvStore.value.activeNodeName,
 	(name, oldName) => {
 		if (name === null && oldName !== null) {
 			ndvCloseTimes.value += 1;
@@ -50,11 +50,11 @@ provide(ExpressionLocalResolveContextSymbol, expressionResolveCtx);
 		<N8nText v-if="nodeIds.length > 1" tag="div" color="text-base" :class="$style.multipleNodes">
 			<div>{{ nodeIds.length }} nodes selected</div>
 			<ul :class="$style.multipleNodesActions">
-				<li v-for="action of contextMenuItems" :key="action.id" :class="$style.multipleNodesAction">
+				<li v-for="action of canvasMenuItems" :key="action.id" :class="$style.multipleNodesAction">
 					<N8nButton
-						type="secondary"
+						variant="outline"
 						:disabled="action.disabled"
-						@click="emit('contextMenuAction', action.id, nodeIds)"
+						@click="emit('canvasMenuAction', action.id, nodeIds)"
 					>
 						{{ action.label }}
 						<N8nKeyboardShortcut v-if="action.shortcut" v-bind="action.shortcut" />

@@ -1,9 +1,10 @@
-import { resolveParameter } from '@/composables/useWorkflowHelpers';
+import { resolveParameter } from '@/app/composables/useWorkflowHelpers';
 import { i18n } from '@n8n/i18n';
-import { isExpression } from '@/utils/expressions';
+import { isExpression } from '@/app/utils/expressions';
 import {
 	FilterError,
-	executeFilterCondition,
+	executeFilterConditionAsync,
+	isSingleValueFilterOperator,
 	validateFieldType,
 	type FilterConditionValue,
 	type FilterOperatorType,
@@ -11,9 +12,11 @@ import {
 	type NodeParameterValue,
 	type INodeProperties,
 } from 'n8n-workflow';
+import { safeRegexAsync } from '@/app/utils/safeRegex';
 import { OPERATORS_BY_ID, type FilterOperatorId } from './constants';
 import type { ConditionResult, FilterOperator } from './types';
 import { DateTime } from 'luxon';
+import type { WorkflowDocumentId } from '@/app/stores/workflowDocument.store';
 
 export const getFilterOperator = (key: string) =>
 	OPERATORS_BY_ID[key as FilterOperatorId] as FilterOperator;
@@ -77,28 +80,45 @@ export const isEmptyInput = (value: unknown): boolean => {
 	return value === '' || value === '=';
 };
 
-export const resolveCondition = ({
+export const resolveCondition = async ({
 	condition,
 	options,
 	index = 0,
+	workflowDocumentId,
 }: {
 	condition: FilterConditionValue;
 	options: FilterOptionsValue;
 	index?: number;
-}): ConditionResult => {
+	workflowDocumentId: WorkflowDocumentId;
+}): Promise<ConditionResult> => {
 	try {
-		const resolved = resolveParameter(
-			condition as unknown as NodeParameterValue,
-		) as FilterConditionValue;
+		const isSingleValue = isSingleValueFilterOperator(condition.operator);
+		// Single-value operators hide rightValue in the UI, so omit it before resolution.
+		const conditionToResolve = isSingleValue
+			? {
+					id: condition.id,
+					leftValue: condition.leftValue,
+					operator: condition.operator,
+				}
+			: condition;
+		const resolved = (await resolveParameter(
+			conditionToResolve as unknown as NodeParameterValue,
+			workflowDocumentId,
+		)) as FilterConditionValue;
 
-		if (resolved.leftValue === undefined || resolved.rightValue === undefined) {
+		if (resolved.leftValue === undefined || (!isSingleValue && resolved.rightValue === undefined)) {
 			return { status: 'resolve_error' };
 		}
 		try {
-			const result = executeFilterCondition(resolved, options, {
-				index,
-				errorFormat: 'inline',
-			});
+			const result = await executeFilterConditionAsync(
+				resolved,
+				options,
+				async (pattern, input, flags) => await safeRegexAsync.test(pattern, input, flags),
+				{
+					index,
+					errorFormat: 'inline',
+				},
+			);
 			return { status: 'success', result, resolved };
 		} catch (error) {
 			let errorMessage = i18n.baseText('parameterInput.error');

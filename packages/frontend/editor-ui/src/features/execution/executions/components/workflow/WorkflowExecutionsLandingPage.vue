@@ -1,36 +1,39 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { PLACEHOLDER_EMPTY_WORKFLOW_ID, VIEWS } from '@/constants';
-import { useUIStore } from '@/stores/ui.store';
-import { useWorkflowsStore } from '@/stores/workflows.store';
+import { useInjectWorkflowId } from '@/app/composables/useInjectWorkflowId';
+import { VIEWS } from '@n8n/frontend-constants/views';
+import { useUIStore } from '@/app/stores/ui.store';
+import { injectWorkflowExecutionStateStore } from '@/app/stores/workflowExecutionState.store';
 import WorkflowExecutionsInfoAccordion from './WorkflowExecutionsInfoAccordion.vue';
 import { useI18n } from '@n8n/i18n';
 
-import { N8nButton, N8nHeading, N8nText } from '@n8n/design-system';
+import { N8nButton, N8nText } from '@n8n/design-system';
+import { injectWorkflowDocumentStore } from '@/app/stores/workflowDocument.store';
 const router = useRouter();
 const route = useRoute();
 const locale = useI18n();
 
+const workflowId = useInjectWorkflowId();
 const uiStore = useUIStore();
-const workflowsStore = useWorkflowsStore();
+const workflowExecutionStateStore = injectWorkflowExecutionStateStore();
+const workflowDocumentStore = injectWorkflowDocumentStore();
 
-const executionCount = computed(() => workflowsStore.currentWorkflowExecutions.length);
-const containsTrigger = computed(() => workflowsStore.workflowTriggerNodes.length > 0);
+const executionCount = computed(
+	() => workflowExecutionStateStore.value.currentWorkflowExecutions.length,
+);
+const containsTrigger = computed(() => workflowDocumentStore.value.workflowTriggerNodes.length > 0);
 
 function onSetupFirstStep(): void {
-	uiStore.addFirstStepOnLoad = true;
-	const workflowRoute = getWorkflowRoute();
-	void router.push(workflowRoute);
-}
+	const resolvedWorkflowId = workflowId.value || route.params.workflowId;
 
-function getWorkflowRoute(): { name: string; params: {} } {
-	const workflowId = workflowsStore.workflowId || route.params.name;
-	if (workflowId === PLACEHOLDER_EMPTY_WORKFLOW_ID) {
-		return { name: VIEWS.NEW_WORKFLOW, params: {} };
-	} else {
-		return { name: VIEWS.WORKFLOW, params: { name: workflowId } };
-	}
+	uiStore.addFirstStepOnLoad = true;
+
+	void router.push({
+		name: VIEWS.WORKFLOW,
+		params: { workflowId: resolvedWorkflowId },
+		query: { ...route.query },
+	});
 }
 </script>
 
@@ -38,20 +41,20 @@ function getWorkflowRoute(): { name: string; params: {} } {
 	<div :class="['workflow-executions-container', $style.container]">
 		<div v-if="executionCount === 0" :class="[$style.messageContainer, $style.noExecutionsMessage]">
 			<div v-if="!containsTrigger" data-test-id="workflow-execution-no-trigger-content">
-				<N8nHeading tag="h2" size="xlarge" color="text-dark" class="mb-2xs">
+				<N8nText tag="h2" step="xl" color="text-dark" class="mb-2xs">
 					{{ locale.baseText('executionsLandingPage.emptyState.noTrigger.heading') }}
-				</N8nHeading>
+				</N8nText>
 				<N8nText size="medium">
 					{{ locale.baseText('executionsLandingPage.emptyState.message') }}
 				</N8nText>
-				<N8nButton class="mt-l" type="tertiary" size="large" @click="onSetupFirstStep">
+				<N8nButton variant="outline" class="mt-l" size="large" @click="onSetupFirstStep">
 					{{ locale.baseText('executionsLandingPage.emptyState.noTrigger.buttonText') }}
 				</N8nButton>
 			</div>
 			<div v-else data-test-id="workflow-execution-no-content">
-				<N8nHeading tag="h2" size="xlarge" color="text-dark" class="mb-2xs">
+				<N8nText tag="h2" step="xl" color="text-dark" class="mb-2xs">
 					{{ locale.baseText('executionsLandingPage.emptyState.heading') }}
-				</N8nHeading>
+				</N8nText>
 				<WorkflowExecutionsInfoAccordion />
 			</div>
 		</div>
@@ -67,10 +70,10 @@ function getWorkflowRoute(): { name: string; params: {} } {
 	display: flex;
 	flex-direction: column;
 	align-items: center;
+	justify-content: center;
 }
 
 .messageContainer {
-	margin-top: var(--spacing--4xl);
 	color: var(--color--text);
 
 	div {

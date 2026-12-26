@@ -2,23 +2,29 @@
 import { computed, nextTick, ref, useTemplateRef, watch } from 'vue';
 import type { DataTable } from '@/features/core/dataTable/dataTable.types';
 import { useI18n } from '@n8n/i18n';
-import type { PathItem } from '@n8n/design-system/components/N8nBreadcrumbs/Breadcrumbs.vue';
+import type { PathItem } from '@n8n/design-system';
 import { useRouter } from 'vue-router';
 import DataTableActions from '@/features/core/dataTable/components/DataTableActions.vue';
 import { PROJECT_DATA_TABLES } from '@/features/core/dataTable/constants';
 import { useDataTableStore } from '@/features/core/dataTable/dataTable.store';
-import { useToast } from '@/composables/useToast';
-import { telemetry } from '@/plugins/telemetry';
+import { useToast } from '@n8n/composables/useToast';
+import { telemetry } from '@/app/plugins/telemetry';
 
-import { N8nBreadcrumbs, N8nInlineTextEdit } from '@n8n/design-system';
+import { N8nBreadcrumbs, N8nBreadcrumbsCurrentItem, N8nInlineTextEdit } from '@n8n/design-system';
 import ProjectBreadcrumb from '@/features/core/folders/components/ProjectBreadcrumb.vue';
 const BREADCRUMBS_SEPARATOR = '/';
 
 type Props = {
 	dataTable: DataTable;
+	/** Locks rename and delete, for example on a protected instance. */
+	schemaReadOnly: boolean;
 };
 
 const props = defineProps<Props>();
+
+defineEmits<{
+	imported: [];
+}>();
 
 const renameInput = useTemplateRef<{ forceFocus: () => void }>('renameInput');
 
@@ -29,6 +35,10 @@ const router = useRouter();
 const toast = useToast();
 
 const editableName = ref(props.dataTable.name);
+
+const isRenameDisabled = computed(
+	() => !dataTableStore.projectPermissions.dataTable.update || props.schemaReadOnly,
+);
 
 const project = computed(() => {
 	return props.dataTable.project ?? null;
@@ -111,26 +121,27 @@ watch(
 				<ProjectBreadcrumb v-if="project" :current-project="project" />
 			</template>
 			<template #append>
-				<span :class="$style.separator">{{ BREADCRUMBS_SEPARATOR }}</span>
-				<N8nInlineTextEdit
-					ref="renameInput"
-					v-model="editableName"
-					data-test-id="data-table-header-name-input"
-					:placeholder="i18n.baseText('dataTable.add.input.name.label')"
-					:class="$style['breadcrumb-current']"
-					:max-length="30"
-					:read-only="false"
-					:disabled="false"
-					@update:model-value="onNameSubmit"
-				/>
+				<N8nBreadcrumbsCurrentItem :separator="BREADCRUMBS_SEPARATOR">
+					<N8nInlineTextEdit
+						ref="renameInput"
+						v-model="editableName"
+						data-test-id="data-table-header-name-input"
+						:placeholder="i18n.baseText('dataTable.add.input.name.label')"
+						:read-only="schemaReadOnly"
+						:disabled="isRenameDisabled"
+						@update:model-value="onNameSubmit"
+					/>
+				</N8nBreadcrumbsCurrentItem>
 			</template>
 		</N8nBreadcrumbs>
 		<div :class="$style['data-table-actions']">
 			<DataTableActions
 				:data-table="props.dataTable"
+				:schema-read-only="schemaReadOnly"
 				location="breadcrumbs"
 				@rename="onRename"
 				@on-deleted="onDelete"
+				@imported="$emit('imported')"
 			/>
 		</div>
 	</div>
@@ -145,17 +156,5 @@ watch(
 .data-table-actions {
 	position: relative;
 	top: var(--spacing--5xs);
-}
-
-.separator {
-	font-size: var(--font-size--xl);
-	color: var(--color--foreground);
-	padding: var(--spacing--3xs) var(--spacing--4xs) var(--spacing--4xs);
-}
-
-.breadcrumb-current {
-	color: $custom-font-dark;
-	font-size: var(--font-size--sm);
-	padding: var(--spacing--3xs) var(--spacing--4xs) var(--spacing--4xs);
 }
 </style>

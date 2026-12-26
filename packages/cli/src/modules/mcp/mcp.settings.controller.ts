@@ -1,18 +1,28 @@
 import { ModuleRegistry, Logger } from '@n8n/backend-common';
-import { type AuthenticatedRequest, WorkflowEntity } from '@n8n/db';
-import { Body, Post, Get, Patch, RestController, GlobalScope, Param } from '@n8n/decorators';
+import { EventService, Publisher } from '@n8n/backend-services';
+import { InstanceSettingsLoaderConfig } from '@n8n/config';
+import { type AuthenticatedRequest } from '@n8n/db';
+import {
+	Body,
+	Post,
+	Get,
+	Patch,
+	RestController,
+	GlobalScope,
+	OnPubSubEvent,
+} from '@n8n/decorators';
 import type { Response } from 'express';
-import { WEBHOOK_NODE_TYPE } from 'n8n-workflow';
 
+import { ForbiddenError } from '@n8n/errors';
+import { listQueryMiddleware } from '@/middlewares';
+import type { ListQuery } from '@/requests';
+import { WorkflowService } from '@/workflows/workflow.service';
+
+import { UpdateAllowedRedirectUrisDto } from './dto/update-allowed-redirect-uris.dto';
 import { UpdateMcpSettingsDto } from './dto/update-mcp-settings.dto';
-import { UpdateWorkflowAvailabilityDto } from './dto/update-workflow-availability.dto';
+import { UpdateWorkflowsAvailabilityDto } from './dto/update-workflows-availability.dto';
 import { McpServerApiKeyService } from './mcp-api-key.service';
 import { McpSettingsService } from './mcp.settings.service';
-
-import { BadRequestError } from '@/errors/response-errors/bad-request.error';
-import { NotFoundError } from '@/errors/response-errors/not-found.error';
-import { WorkflowFinderService } from '@/workflows/workflow-finder.service';
-import { WorkflowService } from '@/workflows/workflow.service';
 
 @RestController('/mcp')
 export class McpSettingsController {
@@ -21,27 +31,59 @@ export class McpSettingsController {
 		private readonly logger: Logger,
 		private readonly moduleRegistry: ModuleRegistry,
 		private readonly mcpServerApiKeyService: McpServerApiKeyService,
-		private readonly workflowFinderService: WorkflowFinderService,
 		private readonly workflowService: WorkflowService,
+		private readonly instanceSettingsLoaderConfig: InstanceSettingsLoaderConfig,
+		private readonly eventService: EventService,
+		private readonly publisher: Publisher,
 	) {}
 
 	@GlobalScope('mcp:manage')
 	@Patch('/settings')
-	async updateSettings(
-		_req: AuthenticatedRequest,
-		_res: Response,
-		@Body dto: UpdateMcpSettingsDto,
-	) {
-		const enabled = dto.mcpAccessEnabled;
-		await this.mcpSettingsService.setEnabled(enabled);
+	async updateSettings(req: AuthenticatedRequest, _res: Response, @Body dto: UpdateMcpSettingsDto) {
+		if (this.instanceSettingsLoaderConfig.mcpManagedByEnv) {
+			throw new ForbiddenError('MCP settings are managed via environment variables');
+		}
+
+		if (dto.mcpAccessEnabled !== undefined) {
+			await this.mcpSettingsService.setEnabled(dto.mcpAccessEnabled);
+			this.eventService.emit('mcp-access-updated', {
+				user: req.user,
+				enabled: dto.mcpAccessEnabled,
+			});
+		}
+
+		if (dto.autoExposeNewWorkflows !== undefined) {
+			await this.mcpSettingsService.setAutoExposeNewWorkflows(dto.autoExposeNewWorkflows);
+		}
+
+		if (dto.preferencesEnabled !== undefined) {
+			await this.mcpSettingsService.setPreferencesEnabled(dto.preferencesEnabled);
+		}
+
+		if (dto.skillsEnabled !== undefined) {
+			await this.mcpSettingsService.setSkillsEnabled(dto.skillsEnabled);
+		}
+
+		await this.refreshMcpModuleSettings();
 		try {
-			await this.moduleRegistry.refreshModuleSettings('mcp');
+			await this.publisher.publishCommand({ command: 'reload-mcp-settings' });
 		} catch (error) {
-			this.logger.warn('Failed to sync MCP settings to module registry', {
+			this.logger.warn('Failed to notify other main processes of the MCP settings', {
 				cause: error instanceof Error ? error.message : String(error),
 			});
 		}
-		return { mcpAccessEnabled: enabled };
+
+		// Always return every value (read back from the source of truth) so the
+		// client can sync local state without a follow-up module-settings fetch.
+		const [mcpAccessEnabled, autoExposeNewWorkflows, preferencesEnabled, skillsEnabled] =
+			await Promise.all([
+				this.mcpSettingsService.getEnabled(),
+				this.mcpSettingsService.getAutoExposeNewWorkflows(),
+				this.mcpSettingsService.getPreferencesEnabled(),
+				this.mcpSettingsService.getSkillsEnabled(),
+			]);
+
+		return { mcpAccessEnabled, autoExposeNewWorkflows, preferencesEnabled, skillsEnabled };
 	}
 
 	@GlobalScope('mcpApiKey:create')
@@ -57,60 +99,69 @@ export class McpSettingsController {
 	}
 
 	@GlobalScope('mcp:manage')
-	@Patch('/workflows/:workflowId/toggle-access')
-	async toggleWorkflowMCPAccess(
+	@Get('/oauth/allowed-redirect-uris')
+	async getAllowedRedirectUris() {
+		const uris = await this.mcpSettingsService.getAllowedRedirectUris();
+		return { uris };
+	}
+
+	@GlobalScope('mcp:manage')
+	@Patch('/oauth/allowed-redirect-uris')
+	async updateAllowedRedirectUris(
+		_req: AuthenticatedRequest,
+		_res: Response,
+		@Body dto: UpdateAllowedRedirectUrisDto,
+	) {
+		await this.mcpSettingsService.setAllowedRedirectUris(dto.uris);
+		return { success: true };
+	}
+
+	// oxlint-disable-next-line typescript/no-deprecated
+	@Get('/workflows', { middlewares: listQueryMiddleware })
+	async getMcpEligibleWorkflows(req: ListQuery.Request, res: Response) {
+		const options: ListQuery.Options = {
+			...req.listQueryOptions,
+			filter: {
+				...req.listQueryOptions?.filter,
+				isArchived: false,
+				availableInMCP: false,
+			},
+		};
+
+		const { workflows, count } = await this.workflowService.getMany(req.user, options, {
+			// Only return workflows the user can edit
+			requiredScopes: ['workflow:update'],
+		});
+
+		res.json({ count, data: workflows });
+	}
+
+	// Ideally we would use ProjectScope here but it only works if projectId is a URL parameter
+	@Patch('/workflows/toggle-access')
+	async toggleWorkflowsMCPAccess(
 		req: AuthenticatedRequest,
 		_res: Response,
-		@Param('workflowId') workflowId: string,
-		@Body dto: UpdateWorkflowAvailabilityDto,
+		@Body dto: UpdateWorkflowsAvailabilityDto,
 	) {
-		const workflow = await this.workflowFinderService.findWorkflowForUser(workflowId, req.user, [
-			'workflow:update',
-		]);
-
-		if (!workflow) {
-			this.logger.warn('User attempted to update MCP availability without permissions', {
-				workflowId,
-				userId: req.user.id,
-			});
-			throw new NotFoundError(
-				'Could not load the workflow - you can only access workflows available to you',
-			);
-		}
-
-		if (!workflow.active && dto.availableInMCP) {
-			throw new BadRequestError('MCP access can only be set for active workflows');
-		}
-
-		const hasWebhooks = workflow.nodes.some(
-			(node) => node.type === WEBHOOK_NODE_TYPE && node.disabled !== true,
-		);
-
-		if (!hasWebhooks) {
-			throw new BadRequestError('MCP access can only be set for webhook-triggered workflows');
-		}
-
-		const workflowUpdate = new WorkflowEntity();
-		const currentSettings = workflow.settings ?? {};
-		workflowUpdate.settings = {
-			...currentSettings,
-			availableInMCP: dto.availableInMCP,
-		};
-		workflowUpdate.versionId = workflow.versionId;
-
-		const updatedWorkflow = await this.workflowService.update(
+		const { changedWorkflows, ...result } = await this.mcpSettingsService.bulkSetAvailableInMCP(
 			req.user,
-			workflowUpdate,
-			workflowId,
-			undefined, // tags
-			undefined, // parentFolderId
-			false, // forceSave
+			dto,
 		);
 
-		return {
-			id: updatedWorkflow.id,
-			settings: updatedWorkflow.settings,
-			versionId: updatedWorkflow.versionId,
-		};
+		void this.mcpSettingsService.broadcastWorkflowMCPAvailabilityChanged(changedWorkflows);
+
+		return result;
+	}
+
+	@OnPubSubEvent('reload-mcp-settings', { instanceType: 'main' })
+	@OnPubSubEvent('pubsub-reconnected', { instanceType: 'main' })
+	async refreshMcpModuleSettings() {
+		try {
+			await this.moduleRegistry.refreshModuleSettings('mcp');
+		} catch (error) {
+			this.logger.warn('Failed to sync MCP settings to module registry', {
+				cause: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 }

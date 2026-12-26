@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { ITaskData } from 'n8n-workflow';
-import { convertToDisplayDateComponents } from '@/utils/formatters/dateFormatter';
+import { convertToDisplayDateComponents } from '@/app/utils/formatters/dateFormatter';
 import { computed } from 'vue';
 import { useI18n } from '@n8n/i18n';
 import { N8nInfoTip, N8nText } from '@n8n/design-system';
@@ -61,6 +61,7 @@ const runMetadata = computed(() => {
 		<N8nInfoTip
 			type="tooltip"
 			theme="info"
+			:class="$style.infoTooltip"
 			:data-test-id="`node-run-info`"
 			tooltip-placement="right"
 		>
@@ -88,6 +89,11 @@ const runMetadata = computed(() => {
 <style lang="scss" module>
 .tooltipRow {
 	display: flex;
+	align-items: center;
 	column-gap: var(--spacing--4xs);
+}
+
+.infoTooltip > span {
+	display: flex;
 }
 </style>

@@ -1,21 +1,39 @@
-import { ModuleMetadata } from '@n8n/decorators';
-import type { EntityClass, ModuleContext, ModuleSettings } from '@n8n/decorators';
+import type { InstanceType } from '@n8n/constants';
+import { ModuleMetadata, SystemTaskMetadata } from '@n8n/decorators';
+import type {
+	EntityClass,
+	ModuleContext,
+	ModuleSettings,
+	PrometheusMetricsCollectorClass,
+} from '@n8n/decorators';
 import { Container, Service } from '@n8n/di';
 import { existsSync } from 'fs';
+import type { NodeLoader } from 'n8n-workflow';
 import path from 'path';
+import { pathToFileURL } from 'url';
 
-import { MissingModuleError } from './errors/missing-module.error';
-import { ModuleConfusionError } from './errors/module-confusion.error';
-import { ModulesConfig } from './modules.config';
-import type { ModuleName } from './modules.config';
 import { LicenseState } from '../license-state';
 import { Logger } from '../logging/logger';
+import { MissingModuleError } from './errors/missing-module.error';
+import { ModuleConfusionError } from './errors/module-confusion.error';
+import { ModuleLoadError } from './errors/module-load.error';
+import { ModulesConfig } from './modules.config';
+import type { ModuleName } from './modules.config';
+
+/** Modules that load from workspace packages instead of the n8n modules directory. */
+export type PackagedModules = Partial<Record<ModuleName, () => Promise<unknown>>>;
+
+const getModuleEntryPath = (modulesDir: string, moduleName: string, isEnterprise = false) =>
+	path.join(modulesDir, isEnterprise ? `${moduleName}.ee` : moduleName, `${moduleName}.module.js`);
+
+export const getModuleEntryUrl = (modulesDir: string, moduleName: string, isEnterprise = false) =>
+	pathToFileURL(getModuleEntryPath(modulesDir, moduleName, isEnterprise)).href;
 
 @Service()
 export class ModuleRegistry {
 	readonly entities: EntityClass[] = [];
 
-	readonly loadDirs: string[] = [];
+	readonly nodeLoaders: NodeLoader[] = [];
 
 	readonly settings: Map<string, ModuleSettings> = new Map();
 
@@ -26,18 +44,87 @@ export class ModuleRegistry {
 		private readonly licenseState: LicenseState,
 		private readonly logger: Logger,
 		private readonly modulesConfig: ModulesConfig,
+		private readonly systemTaskMetadata: SystemTaskMetadata,
 	) {}
 
 	private readonly defaultModules: ModuleName[] = [
+		// policy-infrastructure leads: it registers the enforcement implementation
+		// that every policy feature's checks are run by.
+		'policy-infrastructure',
+		// inbound-auth-core binds the inbound-auth contracts that later modules inject. Modules
+		// initialize in this order, and an unbound abstract constructor parameter resolves to
+		// `undefined` in the container, so it has to run before every consumer.
+		'inbound-auth-core',
 		'insights',
 		'external-secrets',
 		'community-packages',
 		'data-table',
+		// oauth-server precedes mcp and mcp-servers: mcp registers a protected
+		// resource with the oauth-server module's registry on init, and the
+		// custom MCP servers runtime will do the same.
+		'oauth-server',
+		'mcp',
+		'mcp-servers',
+		// service-accounts follows oauth-server: it registers the client of each account
+		// at the OAuth server and checks that that module is active.
+		'service-accounts',
+		// Experiment cleanup (123_surface_mcp_to_claude_trial_users)
+		'mcp-discovery',
+		// EOF Experiment cleanup
 		'provisioning',
 		'breaking-changes',
+		'source-control',
+		'dynamic-credentials',
+		// chat-hub is deprecated and off by default. Opt in with N8N_ENABLED_MODULES=chat-hub.
+		'sso-oidc',
+		'sso-saml',
+		'log-streaming',
+		'ldap',
+		'quick-connect',
+		'workflow-builder',
+		'favorites',
+		'redaction',
+		'instance-registry',
+		'otel',
+		'token-exchange',
+		'instance-version-history',
+		'encryption-key-manager',
+		'oauth-jwe',
+		'n8n-packages',
+		'runtime-credentials',
+		'mcp-registry',
+		'mcp-guard',
+		'workflow-reviews',
+		'inbox',
+		'promotions',
+		// skills precedes instance-ai and agents: agents keeps its skills in the
+		// skills module, so skills must start first. See `eligibleModules`.
+		'skills',
+		'instance-ai',
+		// knowledge precedes agents: a module counts as active only after its own
+		// init, and the agents module reads `isActive('knowledge')` in `settings()`.
+		'knowledge',
+		'agents',
+		// hardening-rules follows agents: its startup scan reads agents when `isActive('agents')`,
+		// and a module counts as active only after its own init.
+		'hardening-rules',
+		'agent-evals',
+		'scim',
+		'type-availability-policies',
+		'execution-ledger',
+		'execution-limits',
+		'custom-fields',
 	];
 
 	private readonly activeModules: string[] = [];
+
+	private warnedSkillsKept = false;
+
+	private readonly packagedModules: PackagedModules = {};
+
+	registerPackagedModules(packagedModules: PackagedModules) {
+		Object.assign(this.packagedModules, packagedModules);
+	}
 
 	get eligibleModules(): ModuleName[] {
 		const { enabledModules, disabledModules } = this.modulesConfig;
@@ -48,7 +135,19 @@ export class ModuleRegistry {
 
 		const defaultPlusEnabled = [...new Set([...this.defaultModules, ...enabledModules])];
 
-		return defaultPlusEnabled.filter((m) => !disabledModules.includes(m));
+		// Agents keep their skills in the skills module, so the agents module needs the skills module.
+		const agentsOn = defaultPlusEnabled.includes('agents') && !disabledModules.includes('agents');
+		const keepSkills = agentsOn && disabledModules.includes('skills');
+		if (keepSkills && !this.warnedSkillsKept) {
+			this.warnedSkillsKept = true;
+			this.logger.warn(
+				'The "skills" module cannot be disabled while the "agents" module is enabled, because agents keep their skills in the skills module. n8n keeps the "skills" module enabled. To disable it, also disable the "agents" module.',
+			);
+		}
+
+		return defaultPlusEnabled.filter(
+			(m) => !disabledModules.includes(m) || (keepSkills && m === 'skills'),
+		);
 	}
 
 	/**
@@ -76,13 +175,47 @@ export class ModuleRegistry {
 		}
 
 		for (const moduleName of modules ?? this.eligibleModules) {
-			try {
-				await import(`${modulesDir}/${moduleName}/${moduleName}.module`);
-			} catch {
+			const importPackagedModule = this.packagedModules[moduleName];
+
+			if (importPackagedModule) {
 				try {
-					await import(`${modulesDir}/${moduleName}.ee/${moduleName}.module`);
+					await importPackagedModule();
 				} catch (error) {
-					throw new MissingModuleError(moduleName, error instanceof Error ? error.message : '');
+					throw new ModuleLoadError(moduleName, error);
+				}
+
+				continue;
+			}
+
+			const entryPath = getModuleEntryPath(modulesDir, moduleName);
+
+			try {
+				await import(pathToFileURL(entryPath).href);
+			} catch (primaryError) {
+				// Only an absent entrypoint means the module may live in the enterprise
+				// directory instead. If the entrypoint is on disk, the failure comes from
+				// its own code - e.g. a dependency it cannot resolve - so surface it.
+				// Retrying with the enterprise path would replace it with a "cannot find
+				// module" error for a directory that never existed, and send the reader
+				// looking for a naming mistake. The filesystem is the reliable test here:
+				// a missing dependency and a missing entrypoint can both surface as
+				// `ERR_MODULE_NOT_FOUND`.
+				if (existsSync(entryPath)) throw new ModuleLoadError(moduleName, primaryError);
+
+				const enterpriseEntryPath = getModuleEntryPath(modulesDir, moduleName, true);
+
+				try {
+					await import(pathToFileURL(enterpriseEntryPath).href);
+				} catch (enterpriseError) {
+					if (existsSync(enterpriseEntryPath)) {
+						throw new ModuleLoadError(moduleName, enterpriseError);
+					}
+
+					// Neither entrypoint is on disk.
+					throw new MissingModuleError(
+						moduleName,
+						primaryError instanceof Error ? primaryError.message : '',
+					);
 				}
 			}
 		}
@@ -92,9 +225,11 @@ export class ModuleRegistry {
 
 			if (entities?.length) this.entities.push(...entities);
 
-			const loadDir = await Container.get(ModuleClass).loadDir?.();
+			const loaders = await Container.get(ModuleClass).nodeLoaders?.();
 
-			if (loadDir) this.loadDirs.push(loadDir);
+			if (loaders?.length) this.nodeLoaders.push(...loaders);
+
+			await Container.get(ModuleClass).commands?.();
 		}
 	}
 
@@ -105,17 +240,36 @@ export class ModuleRegistry {
 	 * specific setup.
 	 *
 	 * `ModuleRegistry.loadModules` must have been called before.
+	 *
+	 * @param only Init only these modules, for a one-off command that needs a few of them.
 	 */
-	async initModules() {
+	async initModules(instanceType: InstanceType, only?: ModuleName[]) {
+		const selected = only ? new Set<string>(only) : undefined;
+
 		for (const [moduleName, moduleEntry] of this.moduleMetadata.getEntries()) {
-			const { licenseFlag, class: ModuleClass } = moduleEntry;
+			if (selected && !selected.has(moduleName)) continue;
+
+			const { licenseFlag, instanceTypes, class: ModuleClass } = moduleEntry;
 
 			if (licenseFlag !== undefined && !this.licenseState.isLicensed(licenseFlag)) {
 				this.logger.debug(`Skipped init for unlicensed module "${moduleName}"`);
 				continue;
 			}
 
+			if (instanceTypes !== undefined && !instanceTypes.includes(instanceType)) {
+				this.logger.debug(
+					`Skipped init for module "${moduleName}" (instance type "${instanceType}" not in: ${instanceTypes.join(', ')})`,
+				);
+				continue;
+			}
+
 			await Container.get(ModuleClass).init?.();
+
+			const systemTasks = await Container.get(ModuleClass).systemTasks?.();
+
+			for (const taskClass of systemTasks ?? []) {
+				this.systemTaskMetadata.register(taskClass);
+			}
 
 			const moduleSettings = await Container.get(ModuleClass).settings?.();
 
@@ -128,6 +282,33 @@ export class ModuleRegistry {
 			this.logger.debug(`Initialized module "${moduleName}"`);
 
 			this.activeModules.push(moduleName);
+		}
+	}
+
+	async getPrometheusMetricsCollectors() {
+		const collectors = new Set<PrometheusMetricsCollectorClass>();
+		for (const name of this.activeModules) {
+			const entry = this.moduleMetadata.get(name);
+			if (!entry) continue;
+
+			const classes = await Container.get(entry.class).prometheusMetrics?.();
+			for (const collector of classes ?? []) collectors.add(collector);
+		}
+		return [...collectors].map((Collector) => Container.get(Collector));
+	}
+
+	/** Registers fold steps contributed by every loaded module. Call after DB init. */
+	async registerFoldSteps() {
+		for (const ModuleClass of this.moduleMetadata.getClasses()) {
+			await Container.get(ModuleClass).registerFoldSteps?.();
+		}
+	}
+
+	/** Calls `ready` on each active module. Call it once the process can take work. */
+	async readyModules() {
+		for (const [moduleName, moduleEntry] of this.moduleMetadata.getEntries()) {
+			if (!this.activeModules.includes(moduleName)) continue;
+			await Container.get(moduleEntry.class).ready?.();
 		}
 	}
 

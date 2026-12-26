@@ -6,12 +6,12 @@ import { deepCopy } from 'n8n-workflow';
 
 import { useI18n } from '@n8n/i18n';
 import type { IUpdateInformation } from '@/Interface';
-import CollectionParameter from './CollectionParameter.vue';
+import CollectionParameter from './Collection/CollectionParameter.vue';
 import ParameterInputFull from './ParameterInputFull.vue';
-import { useNDVStore } from '@/features/ndv/shared/ndv.store';
-import { storeToRefs } from 'pinia';
+import { injectNDVStore } from '@/features/ndv/shared/ndv.store';
 
 import { N8nButton, N8nIcon, N8nInputLabel, N8nText } from '@n8n/design-system';
+import ParameterNewTag from './ParameterNewTag.vue';
 defineOptions({ name: 'MultipleParameter' });
 
 const props = withDefaults(
@@ -32,10 +32,10 @@ const emit = defineEmits<{
 	valueChanged: [parameterData: IUpdateInformation];
 }>();
 
-const ndvStore = useNDVStore();
+const ndvStore = injectNDVStore();
 const i18n = useI18n();
 
-const { activeNode } = storeToRefs(ndvStore);
+const activeNode = computed(() => ndvStore.value.activeNode);
 
 const mutableValues = ref<INodeParameters[]>(deepCopy(props.values));
 
@@ -117,7 +117,9 @@ const valueChanged = (parameterData: IUpdateInformation) => {
 			:underline="true"
 			size="small"
 			color="text-dark"
-		/>
+		>
+			<template #labelSuffix><ParameterNewTag :path="path" /></template>
+		</N8nInputLabel>
 
 		<div
 			v-for="(value, index) in mutableValues"
@@ -184,9 +186,9 @@ const valueChanged = (parameterData: IUpdateInformation) => {
 				}}</N8nText>
 			</div>
 			<N8nButton
+				style="width: 100%"
+				variant="outline"
 				v-if="!isReadOnly"
-				type="tertiary"
-				block
 				:label="addButtonText"
 				@click="addItem()"
 			/>

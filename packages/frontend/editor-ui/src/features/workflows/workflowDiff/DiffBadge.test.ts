@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { createComponentRenderer } from '@/__tests__/render';
 import DiffBadge from '@/features/workflows/workflowDiff/DiffBadge.vue';
-import { NodeDiffStatus } from '@/features/workflows/workflowDiff/useWorkflowDiff';
+import { NodeDiffStatus } from 'n8n-workflow';
 
 const renderComponent = createComponentRenderer(DiffBadge);
 
@@ -88,6 +88,16 @@ describe('DiffBadge', () => {
 		});
 		const modifiedBadge = modifiedContainer.querySelector('.diffBadge');
 		expect(modifiedBadge).toBeInTheDocument();
+	});
+
+	it.each([
+		[NodeDiffStatus.Added, 'diff-badge-added'],
+		[NodeDiffStatus.Deleted, 'diff-badge-deleted'],
+		[NodeDiffStatus.Modified, 'diff-badge-modified'],
+	])('should expose a status-specific test id for %s', (type, testId) => {
+		const { getByTestId } = renderComponent({ props: { type } });
+
+		expect(getByTestId(testId)).toBeInTheDocument();
 	});
 
 	it('should handle unknown status types gracefully', () => {

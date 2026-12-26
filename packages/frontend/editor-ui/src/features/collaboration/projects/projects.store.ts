@@ -2,23 +2,45 @@ import { defineStore } from 'pinia';
 import { ref, watch, computed } from 'vue';
 import { useRoute } from 'vue-router';
 import { useRootStore } from '@n8n/stores/useRootStore';
+import { useLatestFetch } from '@n8n/composables/useLatestFetch';
 import * as dataTableApi from '@/features/core/dataTable/dataTable.api';
 import * as projectsApi from './projects.api';
-import * as workflowsApi from '@/api/workflows';
-import * as workflowsEEApi from '@/api/workflows.ee';
+import * as workflowsApi from '@/app/api/workflows';
+import * as workflowsEEApi from '@/app/api/workflows.ee';
 import * as credentialsApi from '@/features/credentials/credentials.api';
 import * as credentialsEEApi from '@/features/credentials/credentials.ee.api';
+import {
+	getProjectPoolSettings,
+	getProjectSecretProviderConnectionsByProjectId,
+	updateProjectPoolSettings,
+} from '@n8n/rest-api-client';
 import type { Project, ProjectListItem, ProjectsCount } from './projects.types';
 import { ProjectTypes } from './projects.types';
-import { useSettingsStore } from '@/stores/settings.store';
-import { hasPermission } from '@/utils/rbac/permissions';
+import { useSettingsStore } from '@n8n/stores/settings.store';
+import { hasPermission } from '@/app/utils/rbac/permissions';
 import type { IWorkflowDb } from '@/Interface';
 import { useCredentialsStore } from '@/features/credentials/credentials.store';
 import { STORES } from '@n8n/stores';
-import { useUsersStore } from '@/features/settings/users/users.store';
+import { ResponseError } from '@n8n/rest-api-client/utils';
+import { useUsersStore } from '@n8n/stores/users.store';
 import { getResourcePermissions } from '@n8n/permissions';
-import type { CreateProjectDto, UpdateProjectDto } from '@n8n/api-types';
+import type {
+	CreateProjectDto,
+	ProjectPoolSettingsResponse,
+	ProjectWorkflowReviewSettingsResponse,
+	SecretProviderConnection,
+	UpdateProjectDto,
+	UpdateProjectPoolSettingsDto,
+	UpdateProjectWorkflowReviewSettingsDto,
+	WorkflowTransferResult,
+} from '@n8n/api-types';
 import { useSourceControlStore } from '@/features/integrations/sourceControl.ee/sourceControl.store';
+import { hasRole } from '@/app/utils/rbac/checks';
+import { useFavoritesStore } from '@/app/stores/favorites.store';
+import {
+	getProjectWorkflowReviewSettings,
+	updateProjectWorkflowReviewSettings,
+} from '@/features/workflow-reviews/workflowReviews.api';
 
 export type ResourceCounts = {
 	credentials: number;
@@ -38,6 +60,11 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 	const myProjects = ref<ProjectListItem[]>([]);
 	const personalProject = ref<Project | null>(null);
 	const currentProject = ref<Project | null>(null);
+	const currentProjectPoolSettings = ref<ProjectPoolSettingsResponse | null>(null);
+	const { next: nextPoolSettingsFetch } = useLatestFetch();
+	const currentProjectWorkflowReviewSettings = ref<ProjectWorkflowReviewSettingsResponse | null>(
+		null,
+	);
 	const projectsCount = ref<ProjectsCount>({
 		personal: 0,
 		team: 0,
@@ -69,14 +96,19 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 	const isTeamProjectLimitExceeded = computed<boolean>(
 		() => projectsCount.value.team >= teamProjectsLimit.value,
 	);
-	const canCreateProjects = computed<boolean>(
+	const hasTeamProjectQuota = computed<boolean>(
 		() =>
-			(hasUnlimitedProjects.value ||
-				(isTeamProjectFeatureEnabled.value && !isTeamProjectLimitExceeded.value)) &&
-			!sourceControlStore.preferences.branchReadOnly,
+			hasUnlimitedProjects.value ||
+			(isTeamProjectFeatureEnabled.value && !isTeamProjectLimitExceeded.value),
+	);
+	const canCreateProjects = computed<boolean>(
+		() => hasTeamProjectQuota.value && !sourceControlStore.preferences.branchReadOnly,
 	);
 	const hasPermissionToCreateProjects = computed(() =>
 		hasPermission(['rbac'], { rbac: { scope: 'project:create' } }),
+	);
+	const canViewProjects = computed(
+		() => !settingsStore.isChatFeatureEnabled || !hasRole(['global:chatUser']),
 	);
 
 	const projectNavActiveId = computed<string | string[] | null>({
@@ -110,6 +142,27 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 		}
 	};
 
+	const searchProjects = async (params: {
+		search?: string;
+		take?: number;
+		skip?: number;
+		type?: 'personal' | 'team';
+		activated?: boolean;
+	}) => {
+		return await projectsApi.searchProjects(rootStore.restApiContext, params);
+	};
+
+	const searchShareableProjects = async (params: {
+		search?: string;
+		take?: number;
+		skip?: number;
+		type?: 'personal' | 'team';
+		activated?: boolean;
+		includeServiceAccounts?: boolean;
+	}) => {
+		return await projectsApi.searchShareableProjects(rootStore.restApiContext, params);
+	};
+
 	const fetchProject = async (id: string) =>
 		await projectsApi.getProject(rootStore.restApiContext, id);
 
@@ -138,23 +191,71 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 	};
 
 	const updateProject = async (id: Project['id'], projectData: UpdateProjectDto): Promise<void> => {
-		const { name, icon, description } = projectData;
+		const { name, icon, description, customTelemetryTags } = projectData;
 		const payload: UpdateProjectDto = {};
 		if (name !== undefined) payload.name = name;
 		if (icon !== undefined) payload.icon = icon;
 		if (description !== undefined) payload.description = description;
+		if (customTelemetryTags !== undefined) payload.customTelemetryTags = customTelemetryTags;
 		await projectsApi.updateProject(rootStore.restApiContext, id, payload);
 		const projectIndex = myProjects.value.findIndex((p) => p.id === id);
-		const { name: nm, icon: ic, description: desc } = { name, icon, description };
 		if (projectIndex !== -1) {
-			if (nm !== undefined) myProjects.value[projectIndex].name = nm;
-			if (ic !== undefined) myProjects.value[projectIndex].icon = ic;
-			if (desc !== undefined) myProjects.value[projectIndex].description = desc;
+			if (name !== undefined) myProjects.value[projectIndex].name = name;
+			if (icon !== undefined) myProjects.value[projectIndex].icon = icon;
+			if (description !== undefined) myProjects.value[projectIndex].description = description;
 		}
 		if (currentProject.value) {
-			if (nm !== undefined) currentProject.value.name = nm;
-			if (ic !== undefined) currentProject.value.icon = ic;
-			if (desc !== undefined) currentProject.value.description = desc;
+			if (name !== undefined) currentProject.value.name = name;
+			if (icon !== undefined) currentProject.value.icon = icon;
+			if (description !== undefined) currentProject.value.description = description;
+			if (customTelemetryTags !== undefined)
+				currentProject.value.customTelemetryTags = customTelemetryTags;
+		}
+		if (name !== undefined) {
+			useFavoritesStore().renameFavorite(id, 'project', name);
+		}
+	};
+
+	const fetchProjectPoolSettings = async (projectId: string): Promise<void> => {
+		const isLatestPoolSettingsFetch = nextPoolSettingsFetch();
+		currentProjectPoolSettings.value = null;
+		const settings = await getProjectPoolSettings(rootStore.restApiContext, projectId);
+		if (isLatestPoolSettingsFetch() && currentProjectId.value === projectId) {
+			currentProjectPoolSettings.value = settings;
+		}
+	};
+
+	const updateCurrentProjectPoolSettings = async (
+		projectId: string,
+		dto: UpdateProjectPoolSettingsDto,
+	): Promise<void> => {
+		currentProjectPoolSettings.value = await updateProjectPoolSettings(
+			rootStore.restApiContext,
+			projectId,
+			dto,
+		);
+	};
+
+	const fetchProjectWorkflowReviewSettings = async (projectId: string): Promise<void> => {
+		currentProjectWorkflowReviewSettings.value = null;
+		const settings = await getProjectWorkflowReviewSettings(rootStore.restApiContext, projectId);
+		// Drop a response that arrives after the user switched to another project.
+		if (currentProjectId.value === projectId) {
+			currentProjectWorkflowReviewSettings.value = settings;
+		}
+	};
+
+	const updateCurrentProjectWorkflowReviewSettings = async (
+		projectId: string,
+		dto: UpdateProjectWorkflowReviewSettingsDto,
+	): Promise<void> => {
+		const settings = await updateProjectWorkflowReviewSettings(
+			rootStore.restApiContext,
+			projectId,
+			dto,
+		);
+		if (currentProjectId.value === projectId) {
+			currentProjectWorkflowReviewSettings.value = settings;
 		}
 	};
 
@@ -223,37 +324,45 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 
 		// Handle team projects
 		projectNavActiveId.value = workflowHomeProject?.id ?? null;
-		if (workflowHomeProject?.id && !currentProjectId.value) {
-			await getProject(workflowHomeProject?.id);
+		// Compare against the loaded project, not currentProjectId: a `?projectId=` query param
+		// makes currentProjectId truthy without currentProject ever being fetched
+		if (workflowHomeProject?.id && currentProject.value?.id !== workflowHomeProject.id) {
+			try {
+				await getProject(workflowHomeProject.id);
+			} catch (error) {
+				// A user with a share on the workflow and no role in its home project cannot read it.
+				if (!(error instanceof ResponseError) || error.httpStatusCode !== 403) throw error;
+				// A later call for another workflow owns the nav now.
+				if (projectNavActiveId.value !== workflowHomeProject.id) return;
+				projectNavActiveId.value = 'shared';
+				setCurrentProject(null);
+			}
 		}
 	};
 
 	const moveResourceToProject = async (
-		resourceType: 'workflow' | 'credential',
+		resourceType: 'workflow' | 'credential' | 'dataTable',
 		resourceId: string,
 		projectId: string,
 		parentFolderId?: string,
 		shareCredentials?: string[],
-	) => {
+	): Promise<WorkflowTransferResult | undefined> => {
 		if (resourceType === 'workflow') {
-			await workflowsEEApi.moveWorkflowToProject(rootStore.restApiContext, resourceId, {
+			return await workflowsEEApi.moveWorkflowToProject(rootStore.restApiContext, resourceId, {
 				destinationProjectId: projectId,
 				destinationParentFolderId: parentFolderId,
 				shareCredentials,
 			});
-		} else {
-			await credentialsEEApi.moveCredentialToProject(
-				rootStore.restApiContext,
-				resourceId,
-				projectId,
-			);
-			await credentialsStore.fetchAllCredentials(currentProjectId.value);
 		}
+
+		await credentialsEEApi.moveCredentialToProject(rootStore.restApiContext, resourceId, projectId);
+		await credentialsStore.fetchAllCredentials({ projectId: currentProjectId.value });
+		return undefined;
 	};
 
 	const getResourceCounts = async (projectId: string): Promise<ResourceCounts> => {
 		const [credentials, workflows, dataTables] = await Promise.all([
-			credentialsApi.getAllCredentials(rootStore.restApiContext, { projectId }),
+			credentialsApi.getAllCredentials(rootStore.restApiContext, { filter: { projectId } }),
 			workflowsApi.getWorkflows(rootStore.restApiContext, { projectId }),
 			dataTableApi.fetchDataTablesApi(rootStore.restApiContext, projectId),
 		]);
@@ -263,6 +372,15 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 			workflows: workflows.count,
 			dataTables: dataTables.count,
 		};
+	};
+
+	const getProjectSecretProviders = async (
+		projectId: string,
+	): Promise<SecretProviderConnection[]> => {
+		return await getProjectSecretProviderConnectionsByProjectId(
+			rootStore.restApiContext,
+			projectId,
+		);
 	};
 
 	watch(
@@ -277,6 +395,16 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 
 			if (newRoute?.path?.includes('shared')) {
 				projectNavActiveId.value = 'shared';
+				setCurrentProject(null);
+			}
+
+			if (newRoute?.path?.includes('assistant')) {
+				projectNavActiveId.value = 'instance-ai';
+				setCurrentProject(null);
+			}
+
+			if (newRoute?.path?.includes('/inbox')) {
+				projectNavActiveId.value = 'inbox';
 				setCurrentProject(null);
 			}
 
@@ -309,11 +437,16 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 		teamProjects,
 		teamProjectsLimit,
 		hasUnlimitedProjects,
+		hasTeamProjectQuota,
 		canCreateProjects,
+		canViewProjects,
 		hasPermissionToCreateProjects,
 		isTeamProjectFeatureEnabled,
+		globalProjectPermissions,
 		projectNavActiveId,
 		setCurrentProject,
+		searchProjects,
+		searchShareableProjects,
 		getAllProjects,
 		getMyProjects,
 		getPersonalProject,
@@ -324,6 +457,12 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 		refreshCurrentProject,
 		createProject,
 		updateProject,
+		currentProjectPoolSettings,
+		fetchProjectPoolSettings,
+		updateCurrentProjectPoolSettings,
+		currentProjectWorkflowReviewSettings,
+		fetchProjectWorkflowReviewSettings,
+		updateCurrentProjectWorkflowReviewSettings,
 		addMember,
 		updateMemberRole,
 		removeMember,
@@ -332,5 +471,6 @@ export const useProjectsStore = defineStore(STORES.PROJECTS, () => {
 		setProjectNavActiveIdByWorkflowHomeProject,
 		moveResourceToProject,
 		getResourceCounts,
+		getProjectSecretProviders,
 	};
 });

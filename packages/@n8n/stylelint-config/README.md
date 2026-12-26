@@ -84,7 +84,7 @@ The `@n8n/css-var-naming` rule enforces a structured naming pattern for CSS cust
 --n8n--color--primary: #0d6efd;
 --chat--button--background--primary: #0d6efd;
 --p--color--primary-500: #0d6efd;
---p--color--gray-740: #2e3440;
+--color--neutral-850: #2e3440;
 
 /* Component tokens */
 --button--background--primary: #0d6efd;
@@ -289,7 +289,7 @@ pnpm test
 ### Building
 
 ```bash
-pnpm build
+pnpm build:lint-config
 ```
 
 ### Testing the Rule
@@ -307,7 +307,7 @@ pnpm stylelint "path/to/file.scss" --fix --config stylelint.config.mjs
 ### Common Issues
 
 **Issue**: Rule not being applied
-- **Solution**: Make sure package is built: `pnpm build`
+- **Solution**: Make sure package is built: `pnpm build:lint-config`
 
 **Issue**: Too many violations in existing codebase
 - **Solution**: Use `--fix` to auto-fix pattern issues, or add `/* stylelint-disable @n8n/css-var-naming */` temporarily
@@ -351,7 +351,7 @@ When modifying the rule:
 1. Update the rule in `src/rules/css-var-naming.ts`
 2. Add/update tests in `src/rules/css-var-naming.test.ts`
 3. Run tests: `pnpm test`
-4. Build: `pnpm build`
+4. Build: `pnpm build:lint-config`
 5. Update this README if needed
 
 All tests must pass before submitting changes.

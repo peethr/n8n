@@ -1,4 +1,4 @@
-import { CODEMIRROR_TOOLTIP_CONTAINER_ELEMENT_ID } from '@/constants';
+import { CODEMIRROR_TOOLTIP_CONTAINER_ELEMENT_ID } from '@/app/constants';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { EditorView, tooltips } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
@@ -212,7 +212,7 @@ export const codeEditorTheme = ({ isReadOnly, minHeight, maxHeight, rows }: Them
 		},
 		'.cm-completionMatchedText': {
 			textDecoration: 'none',
-			fontWeight: '600',
+			fontWeight: 'var(--font-weight--medium)',
 			color: 'var(--autocomplete--item--color--selected)',
 		},
 		'.cm-faded > span': {

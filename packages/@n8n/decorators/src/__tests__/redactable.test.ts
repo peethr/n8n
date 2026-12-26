@@ -1,4 +1,4 @@
-import { UnexpectedError } from 'n8n-workflow';
+import { UnexpectedError } from '@n8n/errors';
 
 import { Redactable, RedactableError } from '../redactable';
 
@@ -12,6 +12,8 @@ describe('Redactable Decorator', () => {
 				firstName?: string;
 				lastName?: string;
 				role: { slug: string };
+				userKind?: 'person' | 'service';
+				kind?: string;
 			};
 		}) {
 			return arg;
@@ -199,8 +201,43 @@ describe('Redactable Decorator', () => {
 			}).toThrow(RedactableError);
 		});
 
+		it('should carry the user kind', () => {
+			const input = {
+				user: {
+					id: 'sa-1',
+					firstName: 'Deploy bot',
+					role: { slug: 'member' },
+					userKind: 'service' as const,
+				},
+			};
+
+			const result = instance.methodWithUser(input);
+
+			expect(result.user).toEqual({
+				userId: 'sa-1',
+				_firstName: 'Deploy bot',
+				globalRole: 'member',
+				userKind: 'service',
+			});
+		});
+
+		it('should not read the user kind from the `kind` of an entity', () => {
+			// A copy of an entity carries the `kind` of its class initializer, which can be wrong.
+			const input = {
+				user: {
+					id: '123',
+					role: { slug: 'admin' },
+					kind: 'person',
+				},
+			};
+
+			const result = instance.methodWithUser(input);
+
+			expect(result.user).toEqual({ userId: '123', globalRole: 'admin' });
+		});
+
 		it('should correctly apply the original method', () => {
-			const spy = jest.spyOn(instance, 'methodWithUser');
+			const spy = vi.spyOn(instance, 'methodWithUser');
 
 			const input = {
 				user: {

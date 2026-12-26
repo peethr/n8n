@@ -11,10 +11,21 @@ export type DynamicBanner = {
 	priority: number;
 };
 
+type DynamicBannerFilters = {
+	version: string;
+	deploymentType: string;
+	planName?: string;
+	instanceId: string;
+	userId?: string;
+	userCreatedAt?: string;
+	isOwner?: boolean;
+	role?: string;
+	publishedWorkflowCount?: number;
+};
+
 export async function getDynamicBanners(
 	endpoint: string,
-	version: string,
-	deploymentType: string,
+	filters: DynamicBannerFilters,
 ): Promise<DynamicBanner[]> {
-	return await get(endpoint, '', { version, deploymentType });
+	return await get(endpoint, '', filters);
 }

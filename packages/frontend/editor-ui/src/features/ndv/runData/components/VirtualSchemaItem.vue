@@ -1,6 +1,14 @@
 <script lang="ts" setup>
 import TextWithHighlights from './TextWithHighlights.vue';
-import { type IconName } from '@n8n/design-system/components/N8nIcon/icons';
+import { type IconName } from '@n8n/design-system';
+import { saveAs } from 'file-saver';
+import { useUIStore } from '@/app/stores/ui.store';
+import { useWorkflowsStore } from '@/app/stores/workflows.store';
+import { BINARY_DATA_VIEW_MODAL_KEY } from '@/app/constants';
+import type { BinaryMetadata } from '@n8n/design-system';
+import { useToast } from '@n8n/composables/useToast';
+import { useI18n } from '@n8n/i18n';
+import { getBinaryDataFileName } from '@/app/utils/fileUtils';
 
 import { N8nIcon, N8nTooltip } from '@n8n/design-system';
 type Props = {
@@ -23,9 +31,40 @@ type Props = {
 	locked?: boolean;
 	lockedTooltip?: string;
 	runIndex?: number;
+	binaryData?: BinaryMetadata;
 };
 
 const props = defineProps<Props>();
+
+const i18n = useI18n();
+
+async function downloadBinaryData() {
+	if (!props.binaryData) return;
+	try {
+		const { id, fileName, mimeType } = props.binaryData;
+		const url = useWorkflowsStore().getBinaryUrl(id, 'download', fileName ?? '', mimeType);
+		const name = getBinaryDataFileName(props.binaryData);
+		const response = await fetch(url);
+		if (!response.ok) throw new Error('Error downloading file');
+		const blob = await response.blob();
+		saveAs(blob, name);
+	} catch (error) {
+		useToast().showMessage({
+			title: i18n.baseText('runData.downloadBinaryData.error.title'),
+			message: i18n.baseText('runData.downloadBinaryData.error.message'),
+			type: 'error',
+		});
+	}
+}
+
+function viewBinaryData() {
+	useUIStore().openModalWithData({
+		name: BINARY_DATA_VIEW_MODAL_KEY,
+		data: {
+			binaryData: props.binaryData,
+		},
+	});
+}
 
 const emit = defineEmits<{
 	click: [];
@@ -62,7 +101,7 @@ const emit = defineEmits<{
 			<TextWithHighlights class="title" :content="title" :search="props.search" />
 		</div>
 
-		<N8nTooltip v-if="locked" :disabled="!lockedTooltip" :popper-class="$style.tooltip">
+		<N8nTooltip v-if="locked" :disabled="!lockedTooltip" :content-class="$style.tooltip">
 			<template #content>
 				<span v-n8n-html="lockedTooltip" />
 			</template>
@@ -75,6 +114,30 @@ const emit = defineEmits<{
 			:content="value"
 			:search="props.search"
 		/>
+		<div v-if="props.binaryData && !preview" class="binary-controls">
+			<div
+				class="pill binary-control-pill"
+				:class="{
+					'pill--highlight': highlight,
+					'pill--preview': preview,
+					'pill--locked': locked,
+				}"
+				@click="downloadBinaryData"
+			>
+				<N8nIcon class="type-icon" icon="arrow-circle-down" size="small" />
+			</div>
+			<div
+				class="pill binary-control-pill"
+				:class="{
+					'pill--highlight': highlight,
+					'pill--preview': preview,
+					'pill--locked': locked,
+				}"
+				@click="viewBinaryData"
+			>
+				<N8nIcon class="type-icon" :icon="'eye'" size="small" />
+			</div>
+		</div>
 	</div>
 </template>
 
@@ -120,13 +183,13 @@ const emit = defineEmits<{
 
 	&.pill--preview {
 		/* Cannot use CSS variable inside data URL, so instead switching based on data-theme and media query */
-		--schema-preview-dashed-border: url("data:image/svg+xml,%3csvg width='100%25' height='100%25' xmlns='http://www.w3.org/2000/svg'%3e%3crect width='100%25' height='100%25' viewBox='0 0 400 400' fill='none' rx='4' ry='4' stroke='%230000002A' stroke-width='2' stroke-dasharray='4%2c 4' stroke-dashoffset='0' stroke-linecap='square'/%3e%3c/svg%3e");
-		--schema-preview-dashed-border-dark: url("data:image/svg+xml,%3csvg width='100%25' height='100%25' xmlns='http://www.w3.org/2000/svg'%3e%3crect width='100%25' height='100%25' viewBox='0 0 400 400' fill='none' rx='4' ry='4' stroke='%23FFFFFF2A' stroke-width='2' stroke-dasharray='4%2c 4' stroke-dashoffset='0' stroke-linecap='square'/%3e%3c/svg%3e");
+		--schema-preview--border--dashed: url("data:image/svg+xml,%3csvg width='100%25' height='100%25' xmlns='http://www.w3.org/2000/svg'%3e%3crect width='100%25' height='100%25' viewBox='0 0 400 400' fill='none' rx='4' ry='4' stroke='%230000002A' stroke-width='2' stroke-dasharray='4%2c 4' stroke-dashoffset='0' stroke-linecap='square'/%3e%3c/svg%3e");
+		--schema-preview--border--dashed--dark: url("data:image/svg+xml,%3csvg width='100%25' height='100%25' xmlns='http://www.w3.org/2000/svg'%3e%3crect width='100%25' height='100%25' viewBox='0 0 400 400' fill='none' rx='4' ry='4' stroke='%23FFFFFF2A' stroke-width='2' stroke-dasharray='4%2c 4' stroke-dashoffset='0' stroke-linecap='square'/%3e%3c/svg%3e");
 		color: var(--color--text--tint-1);
 		background-color: var(--color--foreground--tint-1);
 		border: none;
 		max-width: calc(100% - var(--spacing--lg));
-		background-image: var(--schema-preview-dashed-border);
+		background-image: var(--schema-preview--border--dashed);
 
 		.title {
 			color: var(--color--text--tint-1);
@@ -136,12 +199,12 @@ const emit = defineEmits<{
 
 @media (prefers-color-scheme: dark) {
 	body:not([data-theme]) .pill--preview {
-		background-image: var(--schema-preview-dashed-border-dark);
+		background-image: var(--schema-preview--border--dashed--dark);
 	}
 }
 
 [data-theme='dark'] .pill--preview {
-	background-image: var(--schema-preview-dashed-border-dark);
+	background-image: var(--schema-preview--border--dashed--dark);
 }
 
 .draggable .pill.pill--highlight {
@@ -180,10 +243,12 @@ const emit = defineEmits<{
 }
 
 .text {
-	font-weight: var(--font-weight-normal);
+	font-weight: var(--font-weight--regular);
 	font-size: var(--font-size--2xs);
 	margin-left: var(--spacing--2xs);
 	word-break: break-word;
+	/** Fixes DS-538 where text was optically un-aligned from baseline **/
+	transform: translateY(-1px);
 }
 
 .collapse-icon {
@@ -195,6 +260,22 @@ const emit = defineEmits<{
 
 .tooltip {
 	max-width: 260px;
+}
+
+.binary-controls {
+	display: inline-flex;
+	gap: var(--spacing--3xs);
+	opacity: 0;
+	transition: all 0.2s ease-in-out;
+	cursor: pointer;
+}
+
+.schema-item:hover .binary-controls {
+	opacity: 1;
+}
+
+.binary-control-pill:hover .type-icon {
+	color: var(--color--primary);
 }
 </style>
 

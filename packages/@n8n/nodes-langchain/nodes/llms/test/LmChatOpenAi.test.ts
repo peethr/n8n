@@ -1,30 +1,51 @@
 /* eslint-disable n8n-nodes-base/node-filename-against-convention */
 /* eslint-disable @typescript-eslint/unbound-method */
 import { ChatOpenAI } from '@langchain/openai';
+import {
+	aiClientFetch,
+	makeN8nLlmFailedAttemptHandler,
+	N8nLlmTracing,
+	openAiTokensUsageParser,
+	getProxyAgent,
+} from '@n8n/ai-utilities';
+import { AiConfig } from '@n8n/config';
+import { Container } from '@n8n/di';
 import { createMockExecuteFunction } from 'n8n-nodes-base/test/nodes/Helpers';
-import type { IDataObject, INode, ISupplyDataFunctions } from 'n8n-workflow';
+import {
+	NodeHelpers,
+	NodeOperationError,
+	type IDataObject,
+	type INode,
+	type INodeParameters,
+	type INodeProperties,
+	type ISupplyDataFunctions,
+} from 'n8n-workflow';
+import type { Mocked } from 'vitest';
+
+import { wrapChatModelMessageInput } from '@utils/chatModelMessageWrapper';
+import { expectFetchReachesBoundedFetch } from '@utils/tests/bounded-fetch';
 
 import * as common from '../LMChatOpenAi/common';
 import { LmChatOpenAi } from '../LMChatOpenAi/LmChatOpenAi.node';
-import { makeN8nLlmFailedAttemptHandler } from '../n8nLlmFailedAttemptHandler';
-import { N8nLlmTracing } from '../N8nLlmTracing';
 
-jest.mock('@langchain/openai');
-jest.mock('../N8nLlmTracing');
-jest.mock('../n8nLlmFailedAttemptHandler');
-jest.mock('../LMChatOpenAi/common');
-jest.mock('@utils/httpProxyAgent', () => ({
-	getProxyAgent: jest.fn().mockReturnValue({}),
+vi.mock('@langchain/openai');
+vi.mock('@n8n/ai-utilities');
+vi.mock('../LMChatOpenAi/common');
+vi.mock('@utils/chatModelMessageWrapper', () => ({
+	wrapChatModelMessageInput: vi.fn((model) => model),
 }));
 
-const MockedChatOpenAI = jest.mocked(ChatOpenAI);
-const MockedN8nLlmTracing = jest.mocked(N8nLlmTracing);
-const mockedMakeN8nLlmFailedAttemptHandler = jest.mocked(makeN8nLlmFailedAttemptHandler);
-const mockedCommon = jest.mocked(common);
+const MockedChatOpenAI = vi.mocked(ChatOpenAI);
+const MockedN8nLlmTracing = vi.mocked(N8nLlmTracing);
+const mockedMakeN8nLlmFailedAttemptHandler = vi.mocked(makeN8nLlmFailedAttemptHandler);
+const mockedCommon = vi.mocked(common);
+const mockedGetProxyAgent = vi.mocked(getProxyAgent);
+const mockedWrapChatModelMessageInput = vi.mocked(wrapChatModelMessageInput);
+const { openAiDefaultHeaders: defaultHeaders } = Container.get(AiConfig);
 
 describe('LmChatOpenAi', () => {
 	let lmChatOpenAi: LmChatOpenAi;
-	let mockContext: jest.Mocked<ISupplyDataFunctions>;
+	let mockContext: Mocked<ISupplyDataFunctions>;
 
 	const mockNode: INode = {
 		id: '1',
@@ -40,29 +61,29 @@ describe('LmChatOpenAi', () => {
 		mockContext = createMockExecuteFunction<ISupplyDataFunctions>(
 			{},
 			node,
-		) as jest.Mocked<ISupplyDataFunctions>;
+		) as Mocked<ISupplyDataFunctions>;
 
 		// Setup default mocks
-		mockContext.getCredentials = jest.fn().mockResolvedValue({
+		mockContext.getCredentials = vi.fn().mockResolvedValue({
 			apiKey: 'test-api-key',
 		});
-		mockContext.getNode = jest.fn().mockReturnValue(node);
-		mockContext.getNodeParameter = jest.fn();
+		mockContext.getNode = vi.fn().mockReturnValue(node);
+		//@ts-expect-error - Mocking
+		mockContext.getNodeParameter = vi.fn();
 
 		// Mock the constructors/functions properly
-		MockedN8nLlmTracing.mockImplementation(() => ({}) as any);
-		mockedMakeN8nLlmFailedAttemptHandler.mockReturnValue(jest.fn());
-
+		mockedMakeN8nLlmFailedAttemptHandler.mockReturnValue(vi.fn());
+		mockedGetProxyAgent.mockReturnValue({} as any);
 		return mockContext;
 	};
 
 	beforeEach(() => {
 		lmChatOpenAi = new LmChatOpenAi();
-		jest.clearAllMocks();
+		vi.clearAllMocks();
 	});
 
 	afterEach(() => {
-		jest.clearAllMocks();
+		vi.clearAllMocks();
 	});
 
 	describe('node description', () => {
@@ -72,7 +93,8 @@ describe('LmChatOpenAi', () => {
 				name: 'lmChatOpenAi',
 				group: ['transform'],
 				version: [1, 1.1, 1.2, 1.3],
-				description: 'For advanced usage with an AI chain',
+				description:
+					'Run GPT models, with optional Responses API for web search, file search, and code execution',
 			});
 		});
 
@@ -89,6 +111,95 @@ describe('LmChatOpenAi', () => {
 			expect(lmChatOpenAi.description.outputs).toEqual(['ai_languageModel']);
 			expect(lmChatOpenAi.description.outputNames).toEqual(['Model']);
 		});
+
+		it('should expose Extra Body as an advanced JSON option', () => {
+			const options = lmChatOpenAi.description.properties.find(
+				(property) => property?.name === 'options',
+			);
+
+			expect(options).toBeDefined();
+			expect(options).toMatchObject({
+				options: expect.arrayContaining([
+					expect.objectContaining({
+						displayName: 'Extra Body',
+						name: 'extraBody',
+						type: 'json',
+						default: '{}',
+					}),
+				]),
+			});
+		});
+
+		describe('default model', () => {
+			const modelProperties = () =>
+				lmChatOpenAi.description.properties.filter((property) => property?.name === 'model');
+
+			it('defaults every node version to gpt-6.1-terra', () => {
+				const defaults = modelProperties().map((property) => property.default);
+				expect(defaults).toEqual(['gpt-6.1-terra', { mode: 'list', value: 'gpt-6.1-terra' }]);
+			});
+
+			it('sends the default model to the client for a new node', async () => {
+				const mockContext = setupMockContext({ typeVersion: 1.3 });
+				const defaultModel = modelProperties().find(
+					(property) => typeof property.default === 'object',
+				)?.default as { value: string };
+				mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+					if (paramName === 'model.value') return defaultModel.value;
+					if (paramName === 'options') return {};
+					return undefined;
+				});
+
+				await lmChatOpenAi.supplyData.call(mockContext, 0);
+
+				expect(MockedChatOpenAI).toHaveBeenCalledWith(
+					expect.objectContaining({ model: 'gpt-6.1-terra' }),
+				);
+			});
+		});
+
+		describe('reasoning effort visibility', () => {
+			const visibleOptions = (model: string, optionValues: INodeParameters = {}) => {
+				const { description } = new LmChatOpenAi();
+				const options = description.properties.find((p) => p?.name === 'options')
+					?.options as INodeProperties[];
+				const nodeValues = {
+					model: { __rl: true, mode: 'id', value: model },
+					options: optionValues,
+				};
+				return options
+					.filter((option) =>
+						NodeHelpers.displayParameterPath(
+							nodeValues,
+							option,
+							'options',
+							{ typeVersion: 1.3 },
+							description,
+						),
+					)
+					.map((option) => option.name);
+			};
+
+			it.each(['o1', 'o3-mini', 'gpt-5-mini', 'gpt-6.1-terra'])(
+				'shows it for the OpenAI reasoning model %s',
+				(model) => {
+					const visible = visibleOptions(model);
+					expect(visible.filter((name) => name === 'reasoningEffort')).toHaveLength(1);
+					expect(visible).not.toContain('modelSupportsReasoning');
+				},
+			);
+
+			it.each(['gpt-4o', 'claude-sonnet-4-5'])('hides it for %s by default', (model) => {
+				const visible = visibleOptions(model);
+				expect(visible).not.toContain('reasoningEffort');
+				expect(visible).toContain('modelSupportsReasoning');
+			});
+
+			it('shows it for a model on a custom endpoint when the user turns on reasoning support', () => {
+				const visible = visibleOptions('claude-sonnet-4-5', { modelSupportsReasoning: true });
+				expect(visible.filter((name) => name === 'reasoningEffort')).toHaveLength(1);
+			});
+		});
 	});
 
 	describe('supplyData', () => {
@@ -96,7 +207,7 @@ describe('LmChatOpenAi', () => {
 			const mockContext = setupMockContext({ typeVersion: 1.2 });
 
 			// Mock getNodeParameter to handle the proper parameter names for v1.2
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return {};
 				return undefined;
@@ -111,14 +222,24 @@ describe('LmChatOpenAi', () => {
 				expect.objectContaining({
 					apiKey: 'test-api-key',
 					model: 'gpt-4o-mini',
-					timeout: 60000,
 					maxRetries: 2,
-					configuration: {},
+					configuration: {
+						fetch: expect.any(Function),
+						organization: '',
+						project: null,
+						adminAPIKey: null,
+						baseURL: 'https://api.openai.com/v1',
+						defaultHeaders,
+						fetchOptions: {
+							dispatcher: {},
+						},
+					},
 					callbacks: expect.arrayContaining([expect.any(Object)]),
 					modelKwargs: {},
 					onFailedAttempt: expect.any(Function),
 				}),
 			);
+			await expectFetchReachesBoundedFetch(MockedChatOpenAI, vi.mocked(aiClientFetch));
 
 			expect(result).toEqual({
 				response: expect.any(Object),
@@ -129,7 +250,7 @@ describe('LmChatOpenAi', () => {
 			const mockContext = setupMockContext({ typeVersion: 1.1 });
 
 			// Mock getNodeParameter to handle the proper parameter names for v1.1
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model') return 'gpt-4o-mini';
 				if (paramName === 'options') return {};
 				return undefined;
@@ -143,9 +264,18 @@ describe('LmChatOpenAi', () => {
 				expect.objectContaining({
 					apiKey: 'test-api-key',
 					model: 'gpt-4o-mini',
-					timeout: 60000,
 					maxRetries: 2,
-					configuration: {},
+					configuration: {
+						fetch: expect.any(Function),
+						organization: '',
+						project: null,
+						adminAPIKey: null,
+						baseURL: 'https://api.openai.com/v1',
+						defaultHeaders,
+						fetchOptions: {
+							dispatcher: {},
+						},
+					},
 					callbacks: expect.arrayContaining([expect.any(Object)]),
 					modelKwargs: {},
 					onFailedAttempt: expect.any(Function),
@@ -157,7 +287,7 @@ describe('LmChatOpenAi', () => {
 			const customBaseURL = 'https://custom-api.example.com/v1';
 			const mockContext = setupMockContext();
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options')
 					return {
@@ -178,10 +308,15 @@ describe('LmChatOpenAi', () => {
 					timeout: 30000,
 					maxRetries: 5,
 					configuration: {
+						fetch: expect.any(Function),
+						organization: '',
+						project: null,
+						adminAPIKey: null,
 						baseURL: customBaseURL,
 						fetchOptions: {
 							dispatcher: {},
 						},
+						defaultHeaders,
 					},
 					callbacks: expect.arrayContaining([expect.any(Object)]),
 					modelKwargs: {},
@@ -199,7 +334,7 @@ describe('LmChatOpenAi', () => {
 				url: customURL,
 			});
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return {};
 				return undefined;
@@ -211,13 +346,17 @@ describe('LmChatOpenAi', () => {
 				expect.objectContaining({
 					apiKey: 'test-api-key',
 					model: 'gpt-4o-mini',
-					timeout: 60000,
 					maxRetries: 2,
 					configuration: {
+						fetch: expect.any(Function),
+						organization: '',
+						project: null,
+						adminAPIKey: null,
 						baseURL: customURL,
 						fetchOptions: {
 							dispatcher: {},
 						},
+						defaultHeaders,
 					},
 					callbacks: expect.arrayContaining([expect.any(Object)]),
 					modelKwargs: {},
@@ -236,7 +375,7 @@ describe('LmChatOpenAi', () => {
 				headerValue: 'custom-value',
 			});
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return {};
 				return undefined;
@@ -248,11 +387,19 @@ describe('LmChatOpenAi', () => {
 				expect.objectContaining({
 					apiKey: 'test-api-key',
 					model: 'gpt-4o-mini',
-					timeout: 60000,
 					maxRetries: 2,
 					configuration: {
+						fetch: expect.any(Function),
+						organization: '',
+						project: null,
+						adminAPIKey: null,
+						baseURL: 'https://api.openai.com/v1',
 						defaultHeaders: {
+							...defaultHeaders,
 							'X-Custom-Header': 'custom-value',
+						},
+						fetchOptions: {
+							dispatcher: {},
 						},
 					},
 					callbacks: expect.arrayContaining([expect.any(Object)]),
@@ -276,7 +423,7 @@ describe('LmChatOpenAi', () => {
 				reasoningEffort: 'high' as const,
 			};
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return options;
 				return undefined;
@@ -295,7 +442,17 @@ describe('LmChatOpenAi', () => {
 					topP: 0.9,
 					timeout: 45000,
 					maxRetries: 3,
-					configuration: {},
+					configuration: {
+						fetch: expect.any(Function),
+						organization: '',
+						project: null,
+						adminAPIKey: null,
+						baseURL: 'https://api.openai.com/v1',
+						defaultHeaders,
+						fetchOptions: {
+							dispatcher: {},
+						},
+					},
 					callbacks: expect.arrayContaining([expect.any(Object)]),
 					modelKwargs: {
 						response_format: { type: 'json_object' },
@@ -312,7 +469,7 @@ describe('LmChatOpenAi', () => {
 				reasoningEffort: 'invalid' as 'low' | 'medium' | 'high',
 			};
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return options;
 				return undefined;
@@ -331,7 +488,7 @@ describe('LmChatOpenAi', () => {
 		it('should create N8nLlmTracing callback', async () => {
 			const mockContext = setupMockContext();
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return {};
 				return undefined;
@@ -339,13 +496,45 @@ describe('LmChatOpenAi', () => {
 
 			await lmChatOpenAi.supplyData.call(mockContext, 0);
 
-			expect(MockedN8nLlmTracing).toHaveBeenCalledWith(mockContext);
+			expect(MockedN8nLlmTracing).toHaveBeenCalledWith(
+				mockContext,
+				expect.objectContaining({
+					tokensUsageParser: openAiTokensUsageParser,
+					redactedHeaders: [],
+				}),
+			);
+		});
+
+		it('should pass the declared header name to N8nLlmTracing', async () => {
+			const mockContext = setupMockContext();
+			mockContext.getCredentials = vi.fn().mockResolvedValue({
+				apiKey: 'test-api-key',
+				header: true,
+				headerName: 'x-custom-header',
+				headerValue: 'secret-value',
+			});
+
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+				if (paramName === 'model.value') return 'gpt-4o-mini';
+				if (paramName === 'options') return {};
+				return undefined;
+			});
+
+			await lmChatOpenAi.supplyData.call(mockContext, 0);
+
+			expect(MockedN8nLlmTracing).toHaveBeenCalledWith(
+				mockContext,
+				expect.objectContaining({
+					tokensUsageParser: openAiTokensUsageParser,
+					redactedHeaders: ['x-custom-header'],
+				}),
+			);
 		});
 
 		it('should create failed attempt handler', async () => {
 			const mockContext = setupMockContext();
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return {};
 				return undefined;
@@ -359,10 +548,29 @@ describe('LmChatOpenAi', () => {
 			);
 		});
 
-		it('should use default values for timeout and maxRetries when not provided', async () => {
+		it('should use default values for maxRetries when not provided', async () => {
 			const mockContext = setupMockContext();
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+				if (paramName === 'model.value') return 'gpt-4o-mini';
+				if (paramName === 'options') return {};
+				return undefined;
+			});
+
+			await lmChatOpenAi.supplyData.call(mockContext, 0);
+
+			// timeout is now controlled at the undici level via fetchOptions dispatcher
+			expect(MockedChatOpenAI).toHaveBeenCalledWith(
+				expect.objectContaining({
+					maxRetries: 2,
+				}),
+			);
+		});
+
+		it('should set supportsStrictToolCalling to false for OpenAI-compatible backends', async () => {
+			const mockContext = setupMockContext();
+
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return {};
 				return undefined;
@@ -372,8 +580,7 @@ describe('LmChatOpenAi', () => {
 
 			expect(MockedChatOpenAI).toHaveBeenCalledWith(
 				expect.objectContaining({
-					timeout: 60000,
-					maxRetries: 2,
+					supportsStrictToolCalling: false,
 				}),
 			);
 		});
@@ -388,7 +595,7 @@ describe('LmChatOpenAi', () => {
 				url: credentialsURL,
 			});
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options')
 					return {
@@ -402,10 +609,15 @@ describe('LmChatOpenAi', () => {
 			expect(MockedChatOpenAI).toHaveBeenCalledWith(
 				expect.objectContaining({
 					configuration: {
+						fetch: expect.any(Function),
+						organization: '',
+						project: null,
+						adminAPIKey: null,
 						baseURL: optionsBaseURL,
 						fetchOptions: {
 							dispatcher: {},
 						},
+						defaultHeaders,
 					},
 				}),
 			);
@@ -417,7 +629,7 @@ describe('LmChatOpenAi', () => {
 				responseFormat: 'text' as const,
 			};
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return options;
 				return undefined;
@@ -440,7 +652,7 @@ describe('LmChatOpenAi', () => {
 			for (const effort of reasoningEffortValues) {
 				const mockContext = setupMockContext();
 
-				mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+				mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 					if (paramName === 'model.value') return 'gpt-4o-mini';
 					if (paramName === 'options')
 						return {
@@ -459,9 +671,223 @@ describe('LmChatOpenAi', () => {
 					}),
 				);
 
-				jest.clearAllMocks();
+				vi.clearAllMocks();
 			}
 		});
+
+		it('should merge extraBody into modelKwargs for Chat Completions', async () => {
+			const mockContext = setupMockContext({ typeVersion: 1.2 });
+			const options = {
+				extraBody: '{"enable_search":true,"custom_temperature":0.25}',
+				responseFormat: 'json_object' as const,
+				reasoningEffort: 'high' as const,
+			};
+
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+				if (paramName === 'model.value') return 'gpt-4o-mini';
+				if (paramName === 'options') return options;
+				return undefined;
+			});
+
+			await lmChatOpenAi.supplyData.call(mockContext, 0);
+
+			expect(MockedChatOpenAI).toHaveBeenCalledWith(
+				expect.objectContaining({
+					modelKwargs: {
+						response_format: { type: 'json_object' },
+						reasoning_effort: 'high',
+						enable_search: true,
+						custom_temperature: 0.25,
+					},
+				}),
+			);
+		});
+
+		it('should merge extraBody into modelKwargs for Responses API', async () => {
+			const mockContext = setupMockContext({ typeVersion: 1.3 });
+			const options = {
+				extraBody: '{"enable_search":true}',
+				promptCacheKey: 'cache_key_1',
+			};
+			const mockResponsesParams = {
+				prompt_cache_key: 'cache_key_1',
+			};
+
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+				if (paramName === 'responsesApiEnabled') return true;
+				if (paramName === 'model.value') return 'gpt-4o-mini';
+				if (paramName === 'options') return options;
+				if (paramName === 'builtInTools') return {};
+				return undefined;
+			});
+
+			//@ts-expect-error - Mocking
+			mockedCommon.prepareAdditionalResponsesParams = vi.fn().mockReturnValue(mockResponsesParams);
+			//@ts-expect-error - Mocking
+			mockedCommon.formatBuiltInTools = vi.fn().mockReturnValue([]);
+
+			await lmChatOpenAi.supplyData.call(mockContext, 0);
+
+			expect(MockedChatOpenAI).toHaveBeenCalledWith(
+				expect.objectContaining({
+					useResponsesApi: true,
+					modelKwargs: {
+						prompt_cache_key: 'cache_key_1',
+						enable_search: true,
+					},
+				}),
+			);
+		});
+
+		it('should reject invalid extraBody JSON values', async () => {
+			const mockContext = setupMockContext();
+
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+				if (paramName === 'model.value') return 'gpt-4o-mini';
+				if (paramName === 'options') return { extraBody: 'not json' };
+				return undefined;
+			});
+
+			const result = lmChatOpenAi.supplyData.call(mockContext, 0);
+			await expect(result).rejects.toThrow('The value in the "Extra Body" field is not valid JSON');
+			await expect(result).rejects.toThrow(NodeOperationError);
+		});
+
+		it.each(['[1,2]', '"invalid"', 'true', 'null'])(
+			'should reject extraBody JSON values that are not objects: %s',
+			async (extraBody) => {
+				const mockContext = setupMockContext();
+
+				mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+					if (paramName === 'model.value') return 'gpt-4o-mini';
+					if (paramName === 'options') return { extraBody };
+					return undefined;
+				});
+
+				const result = lmChatOpenAi.supplyData.call(mockContext, 0);
+				await expect(result).rejects.toThrow(
+					'The value in the "Extra Body" field must be a JSON object',
+				);
+				await expect(result).rejects.toThrow(NodeOperationError);
+			},
+		);
+
+		// Reserved names, refused whatever the caller does with them: this node merges with
+		// `Object.assign`, so `__proto__` would repoint the prototype of the options object.
+		it.each([
+			['{"__proto__":{"polluted":true}}', '__proto__'],
+			['{"constructor":{"x":1}}', 'constructor'],
+		])('should reject a reserved extraBody key: %s', async (extraBody, key) => {
+			const mockContext = setupMockContext();
+
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+				if (paramName === 'model.value') return 'gpt-4o-mini';
+				if (paramName === 'options') return { extraBody };
+				return undefined;
+			});
+
+			const result = lmChatOpenAi.supplyData.call(mockContext, 0);
+			await expect(result).rejects.toThrow(`The "Extra Body" field cannot set "${key}"`);
+			await expect(result).rejects.toThrow(NodeOperationError);
+		});
+
+		it('should wrap Chat Completions models to normalize empty tool-call content', async () => {
+			const mockContext = setupMockContext({ typeVersion: 1.2 });
+			const wrappedModel = { wrapped: true };
+
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+				if (paramName === 'model.value') return 'gpt-4o-mini';
+				if (paramName === 'options') return {};
+				return undefined;
+			});
+			mockedWrapChatModelMessageInput.mockReturnValueOnce(wrappedModel as never);
+
+			const result = await lmChatOpenAi.supplyData.call(mockContext, 0);
+
+			expect(mockedWrapChatModelMessageInput).toHaveBeenCalledTimes(1);
+			expect(mockedWrapChatModelMessageInput).toHaveBeenCalledWith(
+				MockedChatOpenAI.mock.instances[0],
+			);
+			expect(result.response).toBe(wrappedModel);
+		});
+
+		it('should not wrap Responses API models', async () => {
+			const mockContext = setupMockContext({ typeVersion: 1.3 });
+
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+				if (paramName === 'responsesApiEnabled') return true;
+				if (paramName === 'model.value') return 'gpt-4o-mini';
+				if (paramName === 'options') return {};
+				if (paramName === 'builtInTools') return {};
+				return undefined;
+			});
+			//@ts-expect-error - Mocking
+			mockedCommon.formatBuiltInTools = vi.fn().mockReturnValue([]);
+
+			const result = await lmChatOpenAi.supplyData.call(mockContext, 0);
+
+			expect(mockedWrapChatModelMessageInput).not.toHaveBeenCalled();
+			expect(result.response).toBe(MockedChatOpenAI.mock.instances[0]);
+		});
+
+		it.each([true, false])(
+			'should forward json_schema strict=%s and description into Responses API modelKwargs',
+			async (strict) => {
+				const actualCommon = await vi.importActual<typeof common>('../LMChatOpenAi/common');
+				mockedCommon.prepareAdditionalResponsesParams.mockImplementationOnce(
+					actualCommon.prepareAdditionalResponsesParams,
+				);
+				mockedCommon.formatBuiltInTools.mockReturnValueOnce([]);
+
+				const mockContext = setupMockContext({ typeVersion: 1.3 });
+				const options = {
+					textFormat: {
+						textOptions: {
+							type: 'json_schema' as const,
+							name: 'city_test',
+							schema:
+								'{"type":"object","properties":{"city":{"type":"string"},"country":{"type":"string"}},"required":["city","country"],"additionalProperties":false}',
+							description: 'Return a city and country',
+							strict,
+							verbosity: 'low' as const,
+						},
+					},
+				};
+
+				mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
+					if (paramName === 'responsesApiEnabled') return true;
+					if (paramName === 'model.value') return 'gpt-5-mini';
+					if (paramName === 'options') return options;
+					if (paramName === 'builtInTools') return {};
+					return undefined;
+				});
+
+				await lmChatOpenAi.supplyData.call(mockContext, 0);
+
+				expect(MockedChatOpenAI).toHaveBeenCalledWith(
+					expect.objectContaining({
+						useResponsesApi: true,
+						modelKwargs: expect.objectContaining({
+							text: {
+								verbosity: 'low',
+								format: {
+									type: 'json_schema',
+									name: 'city_test',
+									schema: {
+										type: 'object',
+										properties: { city: { type: 'string' }, country: { type: 'string' } },
+										required: ['city', 'country'],
+										additionalProperties: false,
+									},
+									description: 'Return a city and country',
+									strict,
+								},
+							},
+						}),
+					}),
+				);
+			},
+		);
 	});
 
 	describe('methods', () => {
@@ -499,18 +925,18 @@ describe('LmChatOpenAi', () => {
 				custom: true,
 			};
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'responsesApiEnabled') return true;
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return options;
 				return undefined;
 			});
 
-			mockedCommon.prepareAdditionalResponsesParams = jest
-				.fn()
-				.mockReturnValue(mockResponsesParams);
+			//@ts-expect-error - Mocking
+			mockedCommon.prepareAdditionalResponsesParams = vi.fn().mockReturnValue(mockResponsesParams);
 
-			mockedCommon.formatBuiltInTools = jest.fn().mockReturnValue([]);
+			//@ts-expect-error - Mocking
+			mockedCommon.formatBuiltInTools = vi.fn().mockReturnValue([]);
 
 			await lmChatOpenAi.supplyData.call(mockContext, 0);
 
@@ -539,7 +965,7 @@ describe('LmChatOpenAi', () => {
 				},
 			];
 
-			mockContext.getNodeParameter = jest.fn().mockImplementation((paramName: string) => {
+			mockContext.getNodeParameter = vi.fn().mockImplementation((paramName: string) => {
 				if (paramName === 'responsesApiEnabled') return true;
 				if (paramName === 'model.value') return 'gpt-4o-mini';
 				if (paramName === 'options') return {};
@@ -547,7 +973,8 @@ describe('LmChatOpenAi', () => {
 				return undefined;
 			});
 
-			mockedCommon.formatBuiltInTools = jest.fn().mockReturnValue(mockTools);
+			//@ts-expect-error - Mocking
+			mockedCommon.formatBuiltInTools = vi.fn().mockReturnValue(mockTools);
 
 			await lmChatOpenAi.supplyData.call(mockContext, 0);
 

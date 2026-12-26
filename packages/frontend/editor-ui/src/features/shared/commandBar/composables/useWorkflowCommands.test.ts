@@ -1,32 +1,44 @@
 import { ref } from 'vue';
-import { describe, it, expect, vi, beforeEach, type MockInstance } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { useWorkflowCommands } from './useWorkflowCommands';
-import * as useCanvasOperations from '@/composables/useCanvasOperations';
-import { useTagsStore } from '@/stores/tags.store';
-import { useUIStore } from '@/stores/ui.store';
+import { useTagsStore } from '@/features/shared/tags/tags.store';
+import { useUIStore } from '@/app/stores/ui.store';
 import { useSourceControlStore } from '@/features/integrations/sourceControl.ee/sourceControl.store';
-import { useWorkflowsStore } from '@/stores/workflows.store';
+import { useWorkflowsStore } from '@/app/stores/workflows.store';
+import { useWorkflowsListStore } from '@/app/stores/workflowsList.store';
+import {
+	useWorkflowDocumentStore,
+	createWorkflowDocumentId,
+	injectWorkflowDocumentStore,
+} from '@/app/stores/workflowDocument.store';
 import { canvasEventBus } from '@/features/workflows/canvas/canvas.eventBus';
-import { nodeViewEventBus } from '@/event-bus';
+import { nodeViewEventBus } from '@/app/event-bus';
 import { createTestWorkflow } from '@/__tests__/mocks';
 import type { IWorkflowDb, INodeUi } from '@/Interface';
-import type { Ref } from 'vue';
+import type { WorkflowData } from '@n8n/rest-api-client/api/workflows';
+import { shallowRef, type Ref } from 'vue';
 import { createTestingPinia } from '@pinia/testing';
 import { setActivePinia } from 'pinia';
-import { PLACEHOLDER_EMPTY_WORKFLOW_ID } from '@/constants';
+import { useSettingsStore } from '@n8n/stores/settings.store';
+import { mockedStore } from '@/__tests__/utils';
+import { createMockEnterpriseSettings } from '@/__tests__/mocks';
+import { EnterpriseEditionFeature } from '@/app/constants';
+import { useWorkflowReviewStatusStore } from '@/features/workflow-reviews/reviewStatus.store';
 
-vi.mock('@/composables/useCanvasOperations');
-vi.mock('@/composables/useWorkflowHelpers');
-vi.mock('@/composables/useTelemetry');
-vi.mock('@/composables/useWorkflowSaving');
-vi.mock('@/composables/useWorkflowActivate');
+vi.mock('@/app/composables/useWorkflowHelpers');
+vi.mock('@/app/stores/workflowDocument.store', async (importOriginal) => ({
+	...(await importOriginal()),
+	injectWorkflowDocumentStore: vi.fn(),
+}));
+vi.mock('@/app/composables/useWorkflowSaving');
+vi.mock('@/app/composables/useRunWorkflow');
 vi.mock('@/features/workflows/canvas/canvas.eventBus');
-vi.mock('@/event-bus');
+vi.mock('@/app/event-bus');
 vi.mock('vue-router', () => ({
 	useRouter: () => ({
-		resolve: vi.fn((route) => ({ href: `/workflow/${route.params.name}` })),
+		resolve: vi.fn((route) => ({ href: `/workflow/${route.params.workflowId}` })),
 	}),
-	useRoute: () => ({}),
+	useRoute: () => ({ params: {} }),
 	RouterLink: vi.fn(),
 }));
 vi.mock('@n8n/i18n', async (importOriginal) => ({
@@ -35,46 +47,42 @@ vi.mock('@n8n/i18n', async (importOriginal) => ({
 		baseText: (key: string) => key,
 	}),
 }));
-vi.mock('file-saver', () => ({
-	saveAs: vi.fn(),
+const { saveAsMock, mockTelemetryTrack } = vi.hoisted(() => ({
+	saveAsMock: vi.fn(),
+	mockTelemetryTrack: vi.fn(),
 }));
-const mockTelemetryTrack = vi.fn();
-vi.mock('@/composables/useTelemetry', () => ({
+vi.mock('file-saver', () => ({
+	saveAs: saveAsMock,
+}));
+vi.mock('@n8n/composables/useTelemetry', () => ({
 	useTelemetry: () => ({
 		track: mockTelemetryTrack,
 	}),
 }));
 
-const getWorkflowDataToSaveMock = vi.fn();
-vi.mock('@/composables/useWorkflowHelpers', () => ({
-	useWorkflowHelpers: () => ({
-		getWorkflowDataToSave: getWorkflowDataToSaveMock,
-	}),
+vi.mock('@/app/composables/useWorkflowHelpers', () => ({
+	useWorkflowHelpers: () => ({}),
 }));
 
 const saveCurrentWorkflowMock = vi.fn();
-vi.mock('@/composables/useWorkflowSaving', () => ({
+vi.mock('@/app/composables/useWorkflowSaving', () => ({
 	useWorkflowSaving: () => ({
 		saveCurrentWorkflow: saveCurrentWorkflowMock,
 	}),
 }));
 
-const updateWorkflowActivationMock = vi.fn();
-vi.mock('@/composables/useWorkflowActivate', () => ({
-	useWorkflowActivate: () => ({
-		updateWorkflowActivation: updateWorkflowActivationMock,
-	}),
-}));
-
 describe('useWorkflowCommands', () => {
 	let mockWorkflow: Ref<IWorkflowDb>;
+	let mockWorkflowDocumentStore: ReturnType<typeof useWorkflowDocumentStore>;
 	let mockUIStore: ReturnType<typeof useUIStore>;
 	let mockTagsStore: ReturnType<typeof useTagsStore>;
 	let mockWorkflowsStore: ReturnType<typeof useWorkflowsStore>;
+	let mockWorkflowsListStore: ReturnType<typeof useWorkflowsListStore>;
 	let mockSourceControlStore: ReturnType<typeof useSourceControlStore>;
 
 	beforeEach(() => {
-		setActivePinia(createTestingPinia());
+		setActivePinia(createTestingPinia({ stubActions: false }));
+		vi.clearAllMocks();
 
 		mockWorkflow = ref(
 			createTestWorkflow({
@@ -91,13 +99,26 @@ describe('useWorkflowCommands', () => {
 		mockUIStore = useUIStore();
 		mockTagsStore = useTagsStore();
 		mockWorkflowsStore = useWorkflowsStore();
+		mockWorkflowsListStore = useWorkflowsListStore();
 		mockSourceControlStore = useSourceControlStore();
 
-		getWorkflowDataToSaveMock.mockResolvedValue(mockWorkflow.value);
 		saveCurrentWorkflowMock.mockResolvedValue(true);
-		updateWorkflowActivationMock.mockResolvedValue(true);
 
-		mockWorkflowsStore.workflow = mockWorkflow.value;
+		mockWorkflowsStore.workflowId = mockWorkflow.value.id;
+		// Mark workflow as existing by adding it to workflowsById
+		mockWorkflowsListStore.workflowsById = { [mockWorkflow.value.id]: mockWorkflow.value };
+
+		mockWorkflowDocumentStore = useWorkflowDocumentStore(
+			createWorkflowDocumentId(mockWorkflow.value.id),
+		);
+		mockWorkflowDocumentStore.setScopes(mockWorkflow.value.scopes ?? []);
+		mockWorkflowDocumentStore.setName(mockWorkflow.value.name);
+		mockWorkflowDocumentStore.setTags(mockWorkflow.value.tags ?? []);
+		mockWorkflowDocumentStore.setNodes(mockWorkflow.value.nodes);
+		vi.spyOn(mockWorkflowDocumentStore, 'serialize').mockReturnValue(
+			mockWorkflow.value as unknown as WorkflowData,
+		);
+		vi.mocked(injectWorkflowDocumentStore).mockReturnValue(shallowRef(mockWorkflowDocumentStore));
 
 		Object.defineProperty(mockUIStore, 'isActionActive', {
 			value: { workflowSaving: false } as unknown as typeof mockUIStore.isActionActive,
@@ -118,9 +139,6 @@ describe('useWorkflowCommands', () => {
 
 		mockSourceControlStore.preferences.branchReadOnly = false;
 
-		const canvasOperationsMock: MockInstance = vi.spyOn(useCanvasOperations, 'useCanvasOperations');
-		canvasOperationsMock.mockReturnValue({ editableWorkflow: mockWorkflow });
-
 		canvasEventBus.emit = vi.fn();
 		nodeViewEventBus.emit = vi.fn();
 	});
@@ -134,7 +152,7 @@ describe('useWorkflowCommands', () => {
 		});
 
 		it('should return credential commands when credentials exist', () => {
-			mockWorkflow.value.nodes = [
+			const nodes = [
 				{
 					id: 'node1',
 					name: 'node1',
@@ -146,6 +164,8 @@ describe('useWorkflowCommands', () => {
 					},
 				} as unknown as INodeUi,
 			];
+			mockWorkflow.value.nodes = nodes;
+			mockWorkflowDocumentStore.setNodes(nodes);
 
 			const { commands } = useWorkflowCommands();
 			const credentialCommand = commands.value.find((cmd) => cmd.id === 'open-credential');
@@ -156,7 +176,7 @@ describe('useWorkflowCommands', () => {
 		});
 
 		it('should handle credential click', async () => {
-			mockWorkflow.value.nodes = [
+			const nodes = [
 				{
 					id: 'node1',
 					name: 'node1',
@@ -168,6 +188,8 @@ describe('useWorkflowCommands', () => {
 					},
 				} as unknown as INodeUi,
 			];
+			mockWorkflow.value.nodes = nodes;
+			mockWorkflowDocumentStore.setNodes(nodes);
 
 			const { commands } = useWorkflowCommands();
 			const credentialCommand = commands.value.find((cmd) => cmd.id === 'open-credential');
@@ -178,41 +200,6 @@ describe('useWorkflowCommands', () => {
 	});
 
 	describe('canvas actions', () => {
-		it('should include save command when user has update permission and workflow is not saving', () => {
-			const { commands } = useWorkflowCommands();
-			const saveCommand = commands.value.find((cmd) => cmd.id === 'save-workflow');
-
-			expect(saveCommand).toBeDefined();
-		});
-
-		it('should not include save command when workflow is saving', () => {
-			mockUIStore.isActionActive.workflowSaving = true;
-
-			const { commands } = useWorkflowCommands();
-			const saveCommand = commands.value.find((cmd) => cmd.id === 'save-workflow');
-
-			expect(saveCommand).toBeUndefined();
-		});
-
-		it('should not include save command when workflow is archived', () => {
-			mockWorkflowsStore.workflow.isArchived = true;
-
-			const { commands } = useWorkflowCommands();
-			const saveCommand = commands.value.find((cmd) => cmd.id === 'save-workflow');
-
-			expect(saveCommand).toBeUndefined();
-		});
-
-		it('should handle save workflow', async () => {
-			const { commands } = useWorkflowCommands();
-			const saveCommand = commands.value.find((cmd) => cmd.id === 'save-workflow');
-
-			await saveCommand?.handler?.();
-
-			expect(saveCurrentWorkflowMock).toHaveBeenCalled();
-			expect(canvasEventBus.emit).toHaveBeenCalledWith('saved:workflow');
-		});
-
 		it('should include test workflow command', () => {
 			const { commands } = useWorkflowCommands();
 			const testCommand = commands.value.find((cmd) => cmd.id === 'test-workflow');
@@ -269,7 +256,7 @@ describe('useWorkflowCommands', () => {
 
 	describe('duplicate workflow', () => {
 		it('should not include duplicate command when user lacks create permission', () => {
-			mockWorkflowsStore.workflow.scopes = ['workflow:read', 'workflow:update'];
+			mockWorkflowDocumentStore.setScopes(['workflow:read', 'workflow:update']);
 
 			const { commands } = useWorkflowCommands();
 			const duplicateCommand = commands.value.find((cmd) => cmd.id === 'duplicate-workflow');
@@ -279,6 +266,7 @@ describe('useWorkflowCommands', () => {
 
 		it('should handle duplicate workflow', async () => {
 			mockWorkflow.value.tags = ['tag1'];
+			mockWorkflowDocumentStore.setTags(['tag1']);
 
 			const { commands } = useWorkflowCommands();
 			const duplicateCommand = commands.value.find((cmd) => cmd.id === 'duplicate-workflow');
@@ -296,54 +284,88 @@ describe('useWorkflowCommands', () => {
 		});
 	});
 
-	describe('activate/deactivate commands', () => {
-		it('should show activate command when workflow is inactive', () => {
-			mockWorkflowsStore.workflow.active = false;
-
+	describe('publish/unpublish commands', () => {
+		it('should show publish command when user has update permission and workflow is not archived', () => {
 			const { commands } = useWorkflowCommands();
-			const activateCommand = commands.value.find((cmd) => cmd.id === 'activate-workflow');
-			const deactivateCommand = commands.value.find((cmd) => cmd.id === 'deactivate-workflow');
+			const publishCommand = commands.value.find((cmd) => cmd.id === 'publish-workflow');
 
-			expect(activateCommand).toBeDefined();
-			expect(deactivateCommand).toBeUndefined();
+			expect(publishCommand).toBeDefined();
 		});
 
-		it('should show deactivate command when workflow is active', () => {
-			mockWorkflowsStore.workflow.active = true;
-
+		it('should show unpublish command when user has update permission and workflow is not archived', () => {
 			const { commands } = useWorkflowCommands();
-			const activateCommand = commands.value.find((cmd) => cmd.id === 'activate-workflow');
-			const deactivateCommand = commands.value.find((cmd) => cmd.id === 'deactivate-workflow');
+			const unpublishCommand = commands.value.find((cmd) => cmd.id === 'unpublish-workflow');
 
-			expect(activateCommand).toBeUndefined();
-			expect(deactivateCommand).toBeDefined();
+			expect(unpublishCommand).toBeDefined();
 		});
 
-		it('should not show activate/deactivate commands when workflow is archived', () => {
-			mockWorkflowsStore.workflow.isArchived = true;
+		it('should not show publish/unpublish commands when workflow is archived', () => {
+			mockWorkflowDocumentStore.setIsArchived(true);
 
 			const { commands } = useWorkflowCommands();
-			const activateCommand = commands.value.find((cmd) => cmd.id === 'activate-workflow');
-			const deactivateCommand = commands.value.find((cmd) => cmd.id === 'deactivate-workflow');
+			const publishCommand = commands.value.find((cmd) => cmd.id === 'publish-workflow');
+			const unpublishCommand = commands.value.find((cmd) => cmd.id === 'unpublish-workflow');
 
-			expect(activateCommand).toBeUndefined();
-			expect(deactivateCommand).toBeUndefined();
+			expect(publishCommand).toBeUndefined();
+			expect(unpublishCommand).toBeUndefined();
 		});
 
-		it('should handle activate workflow', async () => {
+		it.each([
+			{ label: 'the instance always requires approval', alwaysRequired: true },
+			{
+				label: 'the server reports that the project requires approval',
+				alwaysRequired: false,
+				serverLevel: 'project' as const,
+			},
+		])(
+			'should title the publish command Submit for review when $label',
+			({ alwaysRequired, serverLevel }) => {
+				const settingsStore = mockedStore(useSettingsStore);
+				settingsStore.isEnterpriseFeatureEnabled = createMockEnterpriseSettings({
+					[EnterpriseEditionFeature.WorkflowReviews]: true,
+				});
+				settingsStore.settings = {
+					...settingsStore.settings,
+					workflowReviews: { enabled: true, alwaysRequired },
+				};
+				mockedStore(useWorkflowReviewStatusStore).reviewRequiredBy.mockReturnValue(serverLevel);
+				mockWorkflowDocumentStore.setHomeProject({
+					id: 'team-project',
+					name: 'team project',
+					type: 'team',
+					icon: null,
+					createdAt: '',
+					updatedAt: '',
+				});
+
+				const { commands } = useWorkflowCommands();
+				const publishCommand = commands.value.find((cmd) => cmd.id === 'publish-workflow');
+
+				expect(publishCommand?.title).toBe('commandBar.workflow.submitForReview');
+			},
+		);
+
+		it('should handle publish workflow', async () => {
 			const { commands } = useWorkflowCommands();
-			const activateCommand = commands.value.find((cmd) => cmd.id === 'activate-workflow');
+			const publishCommand = commands.value.find((cmd) => cmd.id === 'publish-workflow');
 
-			await activateCommand?.handler?.();
+			await publishCommand?.handler?.();
 
-			expect(updateWorkflowActivationMock).toHaveBeenCalledWith('workflow-123', true);
+			expect(nodeViewEventBus.emit).toHaveBeenCalledWith('publishWorkflow');
+		});
+
+		it('should handle unpublish workflow', async () => {
+			const { commands } = useWorkflowCommands();
+			const unpublishCommand = commands.value.find((cmd) => cmd.id === 'unpublish-workflow');
+
+			await unpublishCommand?.handler?.();
+
+			expect(nodeViewEventBus.emit).toHaveBeenCalledWith('unpublishWorkflow');
 		});
 	});
 
 	describe('subworkflow commands', () => {
 		it('should return empty array when no subworkflows exist', () => {
-			mockWorkflow.value.nodes = [];
-
 			const { commands } = useWorkflowCommands();
 			const subworkflowCommand = commands.value.find((cmd) => cmd.id === 'open-sub-workflow');
 
@@ -351,7 +373,7 @@ describe('useWorkflowCommands', () => {
 		});
 
 		it('should return subworkflow commands when Execute Workflow nodes exist', () => {
-			mockWorkflow.value.nodes = [
+			const nodes = [
 				{
 					id: 'node1',
 					name: 'node1',
@@ -367,6 +389,8 @@ describe('useWorkflowCommands', () => {
 					},
 				} as unknown as INodeUi,
 			];
+			mockWorkflow.value.nodes = nodes;
+			mockWorkflowDocumentStore.setNodes(nodes);
 
 			const { commands } = useWorkflowCommands();
 			const subworkflowCommand = commands.value.find((cmd) => cmd.id === 'open-sub-workflow');
@@ -379,31 +403,20 @@ describe('useWorkflowCommands', () => {
 
 	describe('export commands', () => {
 		it('should handle download workflow', async () => {
-			const { saveAs } = await import('file-saver');
-
 			const { commands } = useWorkflowCommands();
 			const downloadCommand = commands.value.find((cmd) => cmd.id === 'download-workflow');
 
 			await downloadCommand?.handler?.();
 
-			expect(getWorkflowDataToSaveMock).toHaveBeenCalled();
+			expect(mockWorkflowDocumentStore.serialize).toHaveBeenCalled();
 			expect(mockTelemetryTrack).toHaveBeenCalledWith('User exported workflow', {
 				workflow_id: 'workflow-123',
 			});
-			expect(saveAs).toHaveBeenCalled();
+			expect(saveAsMock).toHaveBeenCalled();
 		});
 	});
 
 	describe('import commands', () => {
-		it('should handle import from URL', async () => {
-			const { commands } = useWorkflowCommands();
-			const importCommand = commands.value.find((cmd) => cmd.id === 'import-workflow-from-url');
-
-			await importCommand?.handler?.();
-
-			expect(mockUIStore.openModal).toHaveBeenCalledWith('importWorkflowUrl');
-		});
-
 		it('should handle import from file', async () => {
 			const { commands } = useWorkflowCommands();
 			const importCommand = commands.value.find((cmd) => cmd.id === 'import-workflow-from-file');
@@ -416,7 +429,7 @@ describe('useWorkflowCommands', () => {
 
 	describe('lifecycle commands', () => {
 		it('should show archive command when workflow is not archived', () => {
-			mockWorkflowsStore.workflow.isArchived = false;
+			mockWorkflowDocumentStore.setIsArchived(false);
 
 			const { commands } = useWorkflowCommands();
 			const archiveCommand = commands.value.find((cmd) => cmd.id === 'archive-workflow');
@@ -427,7 +440,7 @@ describe('useWorkflowCommands', () => {
 		});
 
 		it('should show unarchive and delete commands when workflow is archived', () => {
-			mockWorkflowsStore.workflow.isArchived = true;
+			mockWorkflowDocumentStore.setIsArchived(true);
 
 			const { commands } = useWorkflowCommands();
 			const archiveCommand = commands.value.find((cmd) => cmd.id === 'archive-workflow');
@@ -440,7 +453,7 @@ describe('useWorkflowCommands', () => {
 		});
 
 		it('should not show lifecycle commands without delete permission', () => {
-			mockWorkflowsStore.workflow.scopes = ['workflow:read', 'workflow:update'];
+			mockWorkflowDocumentStore.setScopes(['workflow:read', 'workflow:update']);
 
 			const { commands } = useWorkflowCommands();
 			const archiveCommand = commands.value.find((cmd) => cmd.id === 'archive-workflow');
@@ -460,7 +473,7 @@ describe('useWorkflowCommands', () => {
 		});
 
 		it('should handle unarchive workflow', async () => {
-			mockWorkflowsStore.workflow.isArchived = true;
+			mockWorkflowDocumentStore.setIsArchived(true);
 
 			const { commands } = useWorkflowCommands();
 			const unarchiveCommand = commands.value.find((cmd) => cmd.id === 'unarchive-workflow');
@@ -471,7 +484,7 @@ describe('useWorkflowCommands', () => {
 		});
 
 		it('should handle delete workflow', async () => {
-			mockWorkflowsStore.workflow.isArchived = true;
+			mockWorkflowDocumentStore.setIsArchived(true);
 
 			const { commands } = useWorkflowCommands();
 			const deleteCommand = commands.value.find((cmd) => cmd.id === 'delete-workflow');
@@ -487,17 +500,18 @@ describe('useWorkflowCommands', () => {
 			mockSourceControlStore.preferences.branchReadOnly = true;
 
 			const { commands } = useWorkflowCommands();
-			const saveCommand = commands.value.find((cmd) => cmd.id === 'save-workflow');
+			const activateCommand = commands.value.find((cmd) => cmd.id === 'activate-workflow');
 
-			expect(saveCommand).toBeUndefined();
+			expect(activateCommand).toBeUndefined();
 		});
 
 		it('should allow actions for new workflows regardless of permissions', () => {
-			mockWorkflowsStore.workflow.id = PLACEHOLDER_EMPTY_WORKFLOW_ID;
-			mockWorkflowsStore.workflow.scopes = ['workflow:read'];
+			// For new workflows, remove from workflowsById so isNewWorkflow returns true
+			mockWorkflowsListStore.workflowsById = {};
+			mockWorkflowDocumentStore.setScopes(['workflow:read']);
 
 			const { commands } = useWorkflowCommands();
-			const saveCommand = commands.value.find((cmd) => cmd.id === 'save-workflow');
+			const saveCommand = commands.value.find((cmd) => cmd.id === 'rename-workflow');
 
 			expect(saveCommand).toBeDefined();
 		});

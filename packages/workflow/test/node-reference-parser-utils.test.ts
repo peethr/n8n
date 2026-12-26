@@ -126,10 +126,50 @@ describe('NodeReferenceParserUtils', () => {
 				expected: 'someRandomExpression("oldName")',
 			},
 			{
-				expression: '$("old\\"Name")',
-				previousName: 'old\\"Name',
+				expression: '$("someone\'s node")',
+				previousName: "someone's node",
+				newName: 'other node',
+				expected: '$("other node")',
+			},
+			{
+				expression: '$(\'some "node"\')',
+				previousName: 'some "node"',
+				newName: 'other node',
+				expected: "$('other node')",
+			},
+			{
+				expression: '$("test\\\\some")',
+				previousName: 'test\\some',
+				newName: 'other node',
+				expected: '$("other node")',
+			},
+			{
+				expression: '$("old name")',
+				previousName: 'old name',
+				newName: 'new "name"',
+				expected: '$("new \\"name\\"")',
+			},
+			{
+				expression: '$("old name")',
+				previousName: 'old name',
+				newName: "new 'name'",
+				expected: '$("new \\\'name\\\'")',
+			},
+			{
+				expression: '$("test some")',
+				previousName: 'test some',
+				newName: 'other\\node',
+				expected: '$("other\\\\node")',
+			},
+			{
+				// $("old\"Na\\me\'") -> old"Na\me'
+				expression: '$("old\\"Na\\\\me\\\'")',
+				// old"Na\me'
+				previousName: 'old"Na\\me\'',
+				// n\'ew\"Name
 				newName: 'n\\\'ew\\"Name',
-				expected: '$("n\\\'ew\\"Name")',
+				// $("n\\\'ew\\\"Name") -> n\'ew\"Name
+				expected: '$("n\\\\\\\'ew\\\\\\"Name")',
 			},
 		])(
 			'should correctly transform expression "$expression" with previousName "$previousName" and newName "$newName"',
@@ -313,6 +353,29 @@ describe('NodeReferenceParserUtils', () => {
 				{
 					name: 'P',
 					parameters: { p0: "={{ $('Start').item.json.C_myField }}" },
+				},
+			]);
+		});
+		it('should match the full node name in dot notation', () => {
+			nodes = [
+				makeNode('N', ['$("A").item.json.myField']),
+				makeNode('P', ['$node.Code1.item.json.myField']),
+			];
+			nodeNames = ['A', 'Code', 'Code1', 'N', 'P'];
+
+			const result = extractReferencesInNodeExpressions(nodes, nodeNames, startNodeName);
+			expect([...result.variables.entries()]).toEqual([
+				['myField', '$("A").item.json.myField'],
+				['Code1_myField', '$node.Code1.item.json.myField'],
+			]);
+			expect(result.nodes).toEqual([
+				{
+					name: 'N',
+					parameters: { p0: "={{ $('Start').item.json.myField }}" },
+				},
+				{
+					name: 'P',
+					parameters: { p0: "={{ $('Start').item.json.Code1_myField }}" },
 				},
 			]);
 		});

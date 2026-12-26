@@ -11,7 +11,33 @@ import {
 import { WithCreatedAt } from './abstract-entity';
 import type { WorkflowEntity } from './workflow-entity';
 
-export type DependencyType = 'credential' | 'nodeType' | 'webhookPath' | 'workflowCall';
+// Version of the index structure. When a change to the indexer alters what it
+// extracts, bump this version. The staleness scan behind the rebuild on server
+// start then reindexes every workflow whose rows carry an older version.
+// Version 2: the indexer records `workflowCall` rows for sub-workflow tool and
+// retriever nodes, not only for the Execute Sub-workflow node.
+// Version 3: `nodeType` rows for Message an Agent nodes carry the called
+// `agentId` in `dependencyInfo`.
+// Version 4: the `credentialId` rows of a disabled node carry `disabled: true`
+// in `dependencyInfo`.
+export const WORKFLOW_DEPENDENCY_INDEX_VERSION = 4;
+
+/** The `dependencyInfo` of a `credentialId` row. */
+export type CredentialDependencyInfo = {
+	nodeId: string;
+	nodeVersion: number;
+	/** Only on the rows of a disabled node. A run skips a disabled node. */
+	disabled?: true;
+};
+
+export type DependencyType =
+	| 'credentialId'
+	| 'dataTableId'
+	| 'errorWorkflow'
+	| 'nodeType'
+	| 'webhookPath'
+	| 'workflowCall'
+	| 'workflowIndexed';
 
 @Entity({ name: 'workflow_dependency' })
 export class WorkflowDependency extends WithCreatedAt {
@@ -33,8 +59,17 @@ export class WorkflowDependency extends WithCreatedAt {
 	workflowVersionId: number;
 
 	/**
+	 * The published version ID, if this dependency belongs to a published workflow version.
+	 * - NULL = draft dependency (current behavior)
+	 * - UUID value = published version dependency (the activeVersionId)
+	 */
+	@Column({ type: 'varchar', length: 36, nullable: true })
+	@Index()
+	publishedVersionId: string | null;
+
+	/**
 	 * The type of the dependency.
-	 * credential | nodeType | webhookPath | workflowCall
+	 * credentialId | dataTableId | errorWorkflow | nodeType | webhookPath | workflowCall | workflowIndexed
 	 */
 	@Column({ length: 32 })
 	@Index()
@@ -42,7 +77,7 @@ export class WorkflowDependency extends WithCreatedAt {
 
 	/**
 	 * The ID of the dependency, interpreted based on the dependency type.
-	 * E.g., for 'credential' it would be the credential ID, for 'nodeType' the node type name, etc.
+	 * E.g., for 'credentialId' it would be the credential ID, for 'nodeType' the node type name, etc.
 	 */
 	@Column({ length: 255 })
 	@Index()

@@ -7,10 +7,11 @@ import { averageWorkerLoadFromLoadsAsString, memAsGb } from '../orchestration.ut
 import WorkerJobAccordion from './WorkerJobAccordion.vue';
 import WorkerNetAccordion from './WorkerNetAccordion.vue';
 import WorkerChartsAccordion from './WorkerChartsAccordion.vue';
-import { sortByProperty } from '@n8n/utils/sort/sortByProperty';
+import WorkerMemoryMonitorAccordion from './WorkerMemoryMonitorAccordion.vue';
+import { sortByProperty } from '@n8n/utils/sort/sort-by-property';
 import { useI18n } from '@n8n/i18n';
 
-import { N8nCard, N8nHeading, N8nText } from '@n8n/design-system';
+import { N8nCard, N8nText } from '@n8n/design-system';
 let interval: NodeJS.Timeout;
 
 const orchestrationStore = useOrchestrationStore();
@@ -62,17 +63,27 @@ onBeforeUnmount(() => {
 <template>
 	<N8nCard v-if="worker" :class="$style.cardLink">
 		<template #header>
-			<N8nHeading
+			<N8nText
+				step="md"
 				tag="h2"
 				bold
 				:class="stale ? [$style.cardHeading, $style.stale] : [$style.cardHeading]"
 				data-test-id="worker-card-name"
 			>
-				Name: {{ worker.senderId }} ({{ worker.hostname }}) <br />
-				Average Load: {{ averageWorkerLoadFromLoadsAsString(worker.loadAvg ?? [0]) }} | Free Memory:
-				{{ memAsGb(worker.freeMem).toFixed(2) }}GB / {{ memAsGb(worker.totalMem).toFixed(2) }}GB
+				Name: {{ worker.senderId }} ({{ worker.hostname }}) |
+				{{ i18n.baseText('workerList.item.pool') }}:
+				{{ worker.poolName || i18n.baseText('workerList.item.pool.default') }} |
+				{{ i18n.baseText('workerList.item.queue') }}: {{ worker.queueName }}
+				<br />
+				Average Load: {{ averageWorkerLoadFromLoadsAsString(worker.loadAvg ?? [0]) }} | Free memory:
+				{{ memAsGb(worker.process.memory.available) }}GB /
+				{{
+					memAsGb(
+						worker.isInContainer ? worker.process.memory.constraint : worker.host.memory.total,
+					)
+				}}GB
 				{{ stale ? ' (stale)' : '' }}
-			</N8nHeading>
+			</N8nText>
 		</template>
 		<div :class="$style.cardDescription">
 			<N8nText color="text-light" size="small" :class="$style.container">
@@ -81,9 +92,11 @@ onBeforeUnmount(() => {
 					ago | n8n-Version: {{ worker.version }} | Architecture: {{ worker.arch }} (
 					{{ worker.platform }}) | Uptime: {{ upTime(worker.uptime) }}</span
 				>
+				<br />
 				<WorkerJobAccordion :items="worker.runningJobsSummary" />
 				<WorkerNetAccordion :items="sortedWorkerInterfaces" />
 				<WorkerChartsAccordion :worker-id="worker.senderId" />
+				<WorkerMemoryMonitorAccordion :worker="worker" />
 			</N8nText>
 		</div>
 		<template #append>
@@ -106,7 +119,7 @@ onBeforeUnmount(() => {
 	align-items: stretch;
 
 	&:hover {
-		box-shadow: 0 2px 8px rgba(#441c17, 0.1);
+		box-shadow: var(--shadow--card-hover);
 	}
 }
 

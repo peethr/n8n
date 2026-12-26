@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeMount, onMounted, ref, watch } from 'vue';
 import type { ITemplatesCollection } from '@n8n/rest-api-client/api/templates';
-import Card from '@/components/CollectionWorkflowCard.vue';
+import Card from '@/app/components/CollectionWorkflowCard.vue';
 import TemplatesInfoCard from './TemplatesInfoCard.vue';
 import { VueAgile } from 'vue-agile';
 
@@ -118,7 +118,7 @@ onBeforeMount(() => {
 				:collection="collection"
 				:show-item-count="showItemCount"
 				:width="cardsWidth"
-				@click="(e) => onCardClick(e, collection.id)"
+				@click="(e: MouseEvent) => onCardClick(e, collection.id)"
 			/>
 		</VueAgile>
 		<button

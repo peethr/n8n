@@ -1,24 +1,48 @@
 <script lang="ts" setup>
-import Modal from '@/components/Modal.vue';
 import { useSetupWorkflowCredentialsModalState } from '../composables/useSetupWorkflowCredentialsModalState';
-import { useI18n } from '@n8n/i18n';
+import { useI18n, type BaseTextKey } from '@n8n/i18n';
 import AppsRequiringCredsNotice from './AppsRequiringCredsNotice.vue';
 import SetupTemplateFormStep from './SetupTemplateFormStep.vue';
-import { onMounted, onUnmounted } from 'vue';
-import { useTelemetry } from '@/composables/useTelemetry';
-import { useWorkflowsStore } from '@/stores/workflows.store';
-import { useUIStore } from '@/stores/ui.store';
+import { computed, onMounted, onUnmounted } from 'vue';
+import { useTelemetry } from '@n8n/composables/useTelemetry';
+import { useUIStore } from '@/app/stores/ui.store';
 
-import { N8nButton, N8nHeading } from '@n8n/design-system';
+import { N8nButton, N8nDialog, N8nDialogBody, N8nDialogFooter } from '@n8n/design-system';
+import { injectWorkflowDocumentStore } from '@/app/stores/workflowDocument.store';
+
 const i18n = useI18n();
 const telemetry = useTelemetry();
-const workflowStore = useWorkflowsStore();
+const workflowDocumentStore = injectWorkflowDocumentStore();
 const uiStore = useUIStore();
+
+export type SetupCredentialsModalSource = 'template' | 'builder';
+
+interface ModalData {
+	source?: SetupCredentialsModalSource;
+}
 
 const props = defineProps<{
 	modalName: string;
-	data: {};
+	data: ModalData;
 }>();
+
+const modalOpen = computed(() => uiStore.modalsById[props.modalName]?.open === true);
+
+function closeDialog() {
+	if (uiStore.modalsById[props.modalName]?.open !== true) return;
+	uiStore.closeModal(props.modalName);
+}
+
+function onDialogOpenUpdate(open: boolean) {
+	if (!open) closeDialog();
+}
+
+const modalTitle = computed(() => {
+	if (props.data?.source === 'builder') {
+		return i18n.baseText('setupCredentialsModal.title.builder' as BaseTextKey);
+	}
+	return i18n.baseText('setupCredentialsModal.title');
+});
 
 const {
 	appCredentials,
@@ -33,7 +57,7 @@ const {
 onMounted(() => {
 	setInitialCredentialSelection();
 
-	telemetry.track('User opened cred setup', { source: 'canvas' });
+	telemetry.track('User opened cred setup', { source: props.data?.source ?? 'canvas' });
 });
 
 onUnmounted(() => {
@@ -41,65 +65,52 @@ onUnmounted(() => {
 		completed: numFilledCredentials.value === credentialUsages.value.length,
 		creds_filled: numFilledCredentials.value,
 		creds_needed: credentialUsages.value.length,
-		workflow_id: workflowStore.workflowId,
+		workflow_id: workflowDocumentStore.value.workflowId,
+		source: props.data?.source ?? 'canvas',
 	});
 });
 </script>
 
 <template>
-	<Modal width="700px" max-height="90%" :name="props.modalName">
-		<template #header>
-			<N8nHeading tag="h2" size="xlarge">
-				{{ i18n.baseText('setupCredentialsModal.title') }}
-			</N8nHeading>
-		</template>
-
-		<template #content>
-			<div :class="$style.grid">
-				<div :class="$style.notice" data-test-id="info-callout">
-					<AppsRequiringCredsNotice :app-credentials="appCredentials" />
-				</div>
-
-				<div>
-					<ol :class="$style.appCredentialsContainer">
-						<SetupTemplateFormStep
-							v-for="(credentials, index) in credentialUsages"
-							:key="credentials.key"
-							:class="$style.appCredential"
-							:order="index + 1"
-							:credentials="credentials"
-							:selected-credential-id="selectedCredentialIdByKey[credentials.key]"
-							@credential-selected="setCredential($event.credentialUsageKey, $event.credentialId)"
-							@credential-deselected="unsetCredential($event.credentialUsageKey)"
-						/>
-					</ol>
-				</div>
+	<N8nDialog :open="modalOpen" size="xlarge" :header="modalTitle" @update:open="onDialogOpenUpdate">
+		<N8nDialogBody :data-test-id="`${modalName}-modal`">
+			<div :class="$style.notice" data-test-id="info-callout">
+				<AppsRequiringCredsNotice :app-credentials="appCredentials" :source="props.data?.source" />
 			</div>
-		</template>
 
-		<template #footer>
+			<div>
+				<ol :class="$style.appCredentialsContainer">
+					<SetupTemplateFormStep
+						v-for="(credentials, index) in credentialUsages"
+						:key="credentials.key"
+						:class="$style.appCredential"
+						:order="index + 1"
+						:credentials="credentials"
+						credential-modal-append-to-body
+						:selected-credential-id="selectedCredentialIdByKey[credentials.key]"
+						:source="props.data?.source"
+						@credential-selected="setCredential($event.credentialUsageKey, $event.credentialId)"
+						@credential-deselected="unsetCredential($event.credentialUsageKey)"
+					/>
+				</ol>
+			</div>
+		</N8nDialogBody>
+
+		<N8nDialogFooter>
 			<div :class="$style.footer">
 				<N8nButton
 					size="large"
 					:label="i18n.baseText('templateSetup.continue.button')"
 					:disabled="numFilledCredentials === 0"
 					data-test-id="continue-button"
-					@click="uiStore.closeModal(props.modalName)"
+					@click="closeDialog"
 				/>
 			</div>
-		</template>
-	</Modal>
+		</N8nDialogFooter>
+	</N8nDialog>
 </template>
 
 <style lang="scss" module>
-.grid {
-	margin: 0 auto;
-	margin-top: var(--spacing--lg);
-	display: flex;
-	flex-direction: column;
-	justify-content: center;
-}
-
 .notice {
 	margin-bottom: var(--spacing--2xl);
 }

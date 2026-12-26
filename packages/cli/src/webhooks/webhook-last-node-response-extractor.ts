@@ -1,11 +1,13 @@
 import { Container } from '@n8n/di';
 import get from 'lodash/get';
 import { BinaryDataService } from 'n8n-core';
-import type { INodeExecutionData, ITaskData, Result, WebhookResponseData } from 'n8n-workflow';
-import { BINARY_ENCODING, createResultError, createResultOk, OperationalError } from 'n8n-workflow';
+import { createResultError, createResultOk, type Result } from '@n8n/utils/result';
+import type { INodeExecutionData, ITaskData, WebhookResponseData } from 'n8n-workflow';
+import { BINARY_ENCODING } from 'n8n-workflow';
+import { OperationalError } from '@n8n/errors';
 import type { Readable } from 'node:stream';
 
-import type { WebhookExecutionContext } from '@/webhooks/webhook-execution-context';
+import { BinaryDataAccessService } from '@/binary-data/binary-data-access.service';
 
 /** Response that is not a stream */
 type StaticResponse = {
@@ -21,7 +23,7 @@ type StreamResponse = {
 };
 
 /**
-+ * Extracts the response for a webhook when the response mode is set to
+ * Extracts the response for a webhook when the response mode is set to
  * `lastNode`.
  * Note: We can check either all main outputs or just the first one.
  * For the backward compatibility, by default we only check the first main output.
@@ -29,20 +31,31 @@ type StreamResponse = {
  * until we find one that has data.
  */
 export async function extractWebhookLastNodeResponse(
-	context: WebhookExecutionContext,
 	responseDataType: WebhookResponseData | undefined,
 	lastNodeTaskData: ITaskData,
 	checkAllMainOutputs: boolean = false,
+	options: {
+		responsePropertyName: string | undefined;
+		responseContentType: string | undefined;
+		responseBinaryPropertyName: string | number | boolean | unknown[] | undefined;
+		binaryDataAccess?: { workflowId: string; grantedIds?: string[] };
+	},
 ): Promise<Result<StaticResponse | StreamResponse, OperationalError>> {
 	if (responseDataType === 'firstEntryJson') {
-		return extractFirstEntryJsonFromTaskData(context, lastNodeTaskData, checkAllMainOutputs);
+		return extractFirstEntryJsonFromTaskData(
+			lastNodeTaskData,
+			checkAllMainOutputs,
+			options.responsePropertyName,
+			options.responseContentType,
+		);
 	}
 
 	if (responseDataType === 'firstEntryBinary') {
 		return await extractFirstEntryBinaryFromTaskData(
-			context,
 			lastNodeTaskData,
 			checkAllMainOutputs,
+			options.responseBinaryPropertyName,
+			options.binaryDataAccess,
 		);
 	}
 
@@ -62,9 +75,10 @@ export async function extractWebhookLastNodeResponse(
  * Extracts the JSON data of the first item of the last node
  */
 function extractFirstEntryJsonFromTaskData(
-	context: WebhookExecutionContext,
 	lastNodeTaskData: ITaskData,
 	checkAllMainOutputs: boolean = false,
+	responsePropertyName: string | undefined,
+	responseContentType: string | undefined,
 ): Result<StaticResponse, OperationalError> {
 	const mainOutputs = lastNodeTaskData.data?.main;
 	let firstItem: INodeExecutionData | undefined;
@@ -89,18 +103,12 @@ function extractFirstEntryJsonFromTaskData(
 
 	let lastNodeFirstJsonItem: unknown = firstItem.json;
 
-	const responsePropertyName =
-		context.evaluateSimpleWebhookDescriptionExpression<string>('responsePropertyName');
-
 	if (responsePropertyName !== undefined) {
 		lastNodeFirstJsonItem = get(lastNodeFirstJsonItem, responsePropertyName);
 	}
 
 	// User can set the content type of the response and also the headers.
 	// The `responseContentType` only applies to `firstEntryJson` mode.
-	const responseContentType =
-		context.evaluateSimpleWebhookDescriptionExpression<string>('responseContentType');
-
 	return createResultOk({
 		type: 'static',
 		body: lastNodeFirstJsonItem,
@@ -112,9 +120,10 @@ function extractFirstEntryJsonFromTaskData(
  * Extracts the binary data of the first item of the last node
  */
 async function extractFirstEntryBinaryFromTaskData(
-	context: WebhookExecutionContext,
 	lastNodeTaskData: ITaskData,
 	checkAllMainOutputs: boolean = false,
+	responseBinaryPropertyName: string | number | boolean | unknown[] | undefined,
+	binaryDataAccess?: { workflowId: string; grantedIds?: string[] },
 ): Promise<Result<StaticResponse | StreamResponse, OperationalError>> {
 	const mainOutputs = lastNodeTaskData.data?.main;
 	let lastNodeFirstJsonItem: INodeExecutionData | undefined;
@@ -142,12 +151,6 @@ async function extractFirstEntryBinaryFromTaskData(
 		return createResultError(new OperationalError('No binary data was found to return'));
 	}
 
-	const responseBinaryPropertyName = context.evaluateSimpleWebhookDescriptionExpression<string>(
-		'responseBinaryPropertyName',
-		undefined,
-		'data',
-	);
-
 	if (responseBinaryPropertyName === undefined) {
 		return createResultError(new OperationalError("No 'responseBinaryPropertyName' is set"));
 	} else if (typeof responseBinaryPropertyName !== 'string') {
@@ -166,6 +169,11 @@ async function extractFirstEntryBinaryFromTaskData(
 	// In binary data's case, the mime type takes precedence over any manually
 	// set content type header
 	if (binaryData.id) {
+		await Container.get(BinaryDataAccessService).assertIsAllowed(
+			binaryData.id,
+			binaryDataAccess?.workflowId,
+			binaryDataAccess?.grantedIds,
+		);
 		const stream = await Container.get(BinaryDataService).getAsStream(binaryData.id);
 		return createResultOk({
 			type: 'stream',

@@ -1,25 +1,87 @@
 <script setup lang="ts">
 import CanvasBackground from '@/features/workflows/canvas/components/elements/background/CanvasBackground.vue';
 import { useInjectViewportSync } from '@/features/workflows/workflowDiff/useViewportSync';
-import type { CanvasConnection, CanvasNode } from '@/features/workflows/canvas/canvas.types';
-import { useVueFlow } from '@vue-flow/core';
+import type {
+	CanvasConnection,
+	CanvasEventBusEvents,
+	CanvasNode,
+	CanvasNodeOrGroup,
+} from '@/features/workflows/canvas/canvas.types';
+import type { CanvasRenderData } from '@/features/workflows/canvas/canvas.utils';
+import type { CanvasLayoutEvent } from '@/features/workflows/canvas/composables/useCanvasLayout';
+import { setupVueFlow, type PaddingWithUnit } from '@xyflow/vue';
 import { watch } from 'vue';
 import Canvas from '@/features/workflows/canvas/components/Canvas.vue';
+import { createEventBus } from '@n8n/utils/event-bus';
 
 const props = defineProps<{
 	id: string;
 	nodes: CanvasNode[];
 	connections: CanvasConnection[];
+	renderData: CanvasRenderData;
+	applyLayout?: boolean;
 }>();
+
+// Vue Flow 2 reads a number as pixels. This percentage gives the same space as the padding ratio 1 of Vue Flow 1.
+const TIDY_UP_FIT_VIEW_PADDING = '25%';
+
+// Create eventBus for this canvas to communicate with Canvas component
+const eventBus = createEventBus<CanvasEventBusEvents>();
 const {
 	setViewport,
 	onViewportChange: onLocalViewportChange,
 	onNodeClick,
 	fitView,
-	findNode,
+	getNode,
+	getInternalNode,
 	addSelectedNodes,
 	onPaneClick,
-} = useVueFlow({ id: props.id });
+	onNodesInitialized,
+	updateNode,
+} = setupVueFlow<CanvasNodeOrGroup, CanvasConnection>({ id: props.id });
+
+// Trigger tidy-up after nodes are initialized if applyLayout is true
+onNodesInitialized(() => {
+	if (props.applyLayout) {
+		eventBus.emit('tidyUp', { source: 'import-workflow-data' });
+	}
+});
+
+/**
+ * Calculate the offset needed to shift nodes so the topmost-leftmost node is at origin.
+ * Finds the anchor node (smallest Y, then smallest X) and returns the negative of its position.
+ */
+function calculateOriginOffset(nodes: Array<{ x: number; y: number }>): { x: number; y: number } {
+	if (nodes.length === 0) return { x: 0, y: 0 };
+
+	let minX = nodes[0].x;
+	let minY = nodes[0].y;
+
+	for (const node of nodes) {
+		if (node.y < minY || (node.y === minY && node.x < minX)) {
+			minX = node.x;
+			minY = node.y;
+		}
+	}
+
+	return { x: -minX, y: -minY };
+}
+
+// Apply calculated positions when Canvas emits tidy-up event
+// Shift all nodes so the leftmost topmost node is at origin {x: 0, y: 0}
+// This ensures both canvases in the diff view have aligned anchor nodes
+async function onTidyUp({ result }: CanvasLayoutEvent) {
+	const offset = calculateOriginOffset(result.nodes);
+
+	result.nodes.forEach(({ id, x, y }) => {
+		updateNode(id, { position: { x: x + offset.x, y: y + offset.y } });
+	});
+
+	// Zoom to fit after positions are updated
+	setTimeout(() => {
+		void fitView({ padding: TIDY_UP_FIT_VIEW_PADDING });
+	}, 100);
+}
 
 const { triggerViewportChange, onViewportChange, selectedDetailId, triggerNodeClick } =
 	useInjectViewportSync();
@@ -50,7 +112,7 @@ onNodeClick(({ node }) => triggerNodeClick(node.id));
 onPaneClick(() => {
 	setTimeout(() => {
 		// prevent pane clicks from deselecting nodes
-		const node = findNode(selectedDetailId.value);
+		const node = getNode(selectedDetailId.value);
 		if (!node) {
 			addSelectedNodes([]);
 			return;
@@ -60,22 +122,38 @@ onPaneClick(() => {
 });
 
 watch(selectedDetailId, (id) => {
-	const node = findNode(id);
-	if (!node) {
+	const node = getNode(id);
+	const internalNode = getInternalNode(id);
+	if (!node || !internalNode) {
 		addSelectedNodes([]); // Clear selection if node not found
 		return;
 	}
 	addSelectedNodes([node]); // Add node to selection
-	const desiredPixelPadding = node.dimensions.height * 5;
-	const nodeBoundingSize = Math.max(node.dimensions.width, node.dimensions.height);
+	const { width = 0, height = 0 } = internalNode.measured;
+	const desiredPixelPadding = height * 5;
+	const nodeBoundingSize = Math.max(width, height);
 	const paddingRatio = desiredPixelPadding / nodeBoundingSize;
-	void fitView({ nodes: [node.id], padding: paddingRatio, duration: 500 });
+	// Vue Flow 2 reads a number as pixels. Convert the ratio to the percentage that gives the same
+	// space. A node that Vue Flow has not measured yet has no size, so it gets the default padding.
+	const padding: PaddingWithUnit | undefined =
+		nodeBoundingSize > 0 ? `${(paddingRatio / (2 * (1 + paddingRatio))) * 100}%` : undefined;
+	void fitView({ nodes: [{ id: node.id }], padding, duration: 500 });
 });
 </script>
 
 <template>
 	<div style="width: 100%; height: 100%; position: relative">
-		<Canvas :id :nodes :connections :read-only="true" style="width: 100%; height: 100%">
+		<Canvas
+			:id
+			:nodes
+			:connections
+			:render-data="renderData"
+			:read-only="true"
+			:event-bus="eventBus"
+			:show-node-groups="false"
+			style="width: 100%; height: 100%"
+			@tidy-up="onTidyUp"
+		>
 			<template #node="{ nodeProps }">
 				<slot name="node" v-bind="{ nodeProps }" />
 			</template>

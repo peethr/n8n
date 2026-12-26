@@ -5,17 +5,22 @@ import { useRouter } from 'vue-router';
 import AuthView from './AuthView.vue';
 
 import { useI18n } from '@n8n/i18n';
-import { useToast } from '@/composables/useToast';
-import { useUsersStore } from '@/features/settings/users/users.store';
+import { createPasswordRules } from '@n8n/design-system';
+import { useToast } from '@n8n/composables/useToast';
+import { useSettingsStore } from '@n8n/stores/settings.store';
+import { useUsersStore } from '@n8n/stores/users.store';
 
 import type { FormFieldValueUpdate, IFormBoxConfig } from '@/Interface';
-import { MFA_AUTHENTICATION_CODE_INPUT_MAX_LENGTH, VIEWS } from '@/constants';
+import { MFA_AUTHENTICATION_CODE_INPUT_MAX_LENGTH } from '@/app/constants';
+import { VIEWS } from '@n8n/frontend-constants/views';
 
 const usersStore = useUsersStore();
+const settingsStore = useSettingsStore();
 
 const locale = useI18n();
 const toast = useToast();
 const router = useRouter();
+const passwordMinLength = settingsStore.userManagement.passwordMinLength ?? 8;
 
 const password = ref('');
 const loading = ref(false);
@@ -99,8 +104,10 @@ onMounted(async () => {
 					label: locale.baseText('auth.newPassword'),
 					type: 'password',
 					required: true,
-					validationRules: [{ name: 'DEFAULT_PASSWORD_RULES' }],
-					infoText: locale.baseText('auth.defaultPasswordRequirements'),
+					validationRules: [createPasswordRules(passwordMinLength)],
+					infoText: locale.baseText('auth.defaultPasswordRequirements', {
+						interpolate: { minimum: passwordMinLength },
+					}),
 					autocomplete: 'new-password',
 					capitalize: true,
 				},

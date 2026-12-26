@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { CanvasEdgeProps } from '@/features/workflows/canvas/components/elements/edges/CanvasEdge.vue';
 import Edge from '@/features/workflows/canvas/components/elements/edges/CanvasEdge.vue';
-import { BaseEdge } from '@vue-flow/core';
+import { BaseEdge } from '@xyflow/vue';
 
 const props = defineProps<CanvasEdgeProps>();
 </script>
@@ -14,7 +14,7 @@ const props = defineProps<CanvasEdgeProps>();
 				:key="segment[0]"
 				:style="{
 					strokeWidth: 15,
-					stroke: 'var(--edge-highlight-color)',
+					stroke: 'var(--edge--color--highlight)',
 				}"
 				:path="segment[0]"
 				:interaction-width="0"

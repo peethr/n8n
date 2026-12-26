@@ -1,27 +1,34 @@
 <script setup lang="ts">
-import { watch, reactive, toRefs, computed, onBeforeUnmount } from 'vue';
+import { watch, reactive, toRefs, computed, onBeforeUnmount, onMounted, inject, ref } from 'vue';
 
-import { useNodeTypesStore } from '@/stores/nodeTypes.store';
+import { useNodeTypesStore } from '@/app/stores/nodeTypes.store';
 import { useNodeCreatorStore } from '@/features/shared/nodeCreator/nodeCreator.store';
-import SlideTransition from '@/components/transitions/SlideTransition.vue';
+import SlideTransition from '@/app/components/transitions/SlideTransition.vue';
 
 import { useViewStacks } from '../composables/useViewStacks';
 import { useKeyboardNavigation } from '../composables/useKeyboardNavigation';
 import { useActionsGenerator } from '../composables/useActionsGeneration';
 import NodesListPanel from './Panel/NodesListPanel.vue';
 import { useCredentialsStore } from '@/features/credentials/credentials.store';
-import { useUIStore } from '@/stores/ui.store';
-import { useBannersStore } from '@/stores/banners.store';
-import { DRAG_EVENT_DATA_KEY } from '@/constants';
+import { useBannersStore } from '@/features/shared/banners/banners.store';
+import { useUIStore } from '@/app/stores/ui.store';
+import { DRAG_EVENT_DATA_KEY } from '@/app/constants';
+import { EmbeddedCanvasElementKey } from '@/app/constants/injectionKeys';
 import { useChatPanelStore } from '@/features/ai/assistant/chatPanel.store';
+import { useFocusPanelStore } from '@/app/stores/focusPanel.store';
+import { useSettingsStore } from '@n8n/stores/settings.store';
+import { useAiGateway } from '@/app/composables/useAiGateway';
 import type { NodeTypeSelectedPayload } from '@/Interface';
-import { onClickOutside } from '@vueuse/core';
+import { onClickOutside, useElementBounding } from '@vueuse/core';
 
-import { N8nIconButton } from '@n8n/design-system';
+import { N8nIconButton, OVERLAY_LAYER_SELECTOR } from '@n8n/design-system';
+import { useI18n } from '@n8n/i18n';
 // elements that should not trigger onClickOutside
 const OUTSIDE_CLICK_WHITELIST = [
 	// different modals
 	'.el-overlay-dialog',
+	// reka-ui overlays (N8nPopover, N8nDialog) teleport to body
+	OVERLAY_LAYER_SELECTOR,
 ];
 
 export interface Props {
@@ -30,17 +37,22 @@ export interface Props {
 }
 
 const props = defineProps<Props>();
+const i18n = useI18n();
 const { resetViewStacks } = useViewStacks();
 const { registerKeyHook } = useKeyboardNavigation();
 const emit = defineEmits<{
 	closeNodeCreator: [];
 	nodeTypeSelected: [value: NodeTypeSelectedPayload[]];
+	emptyGroupSelected: [];
 }>();
 const uiStore = useUIStore();
 const bannersStore = useBannersStore();
 const chatPanelStore = useChatPanelStore();
+const focusPanelStore = useFocusPanelStore();
+const settingsStore = useSettingsStore();
 
-const { setShowScrim, setActions, setMergeNodes } = useNodeCreatorStore();
+const nodeCreatorStore = useNodeCreatorStore();
+const { setActions, setMergeNodes, consumePendingInitialViewStack } = nodeCreatorStore;
 const { generateMergedNodesAndActions } = useActionsGenerator();
 
 const state = reactive({
@@ -48,24 +60,41 @@ const state = reactive({
 	mousedownInsideEvent: null as MouseEvent | null,
 });
 
-const showScrim = computed(() => useNodeCreatorStore().showScrim);
-
 const viewStacksLength = computed(() => useViewStacks().viewStacks.length);
+
+// An embedded editor (e.g. the Instance AI split view) renders its own header
+// below the page top, so the panel aligns to that editor's canvas instead.
+const embeddedCanvas = inject(EmbeddedCanvasElementKey, ref(null));
+const { top: embeddedCanvasTop } = useElementBounding(embeddedCanvas);
+
+// A replacement from the setup panel opens beside the focus panel, so the card stays in view.
+const isBesideFocusPanel = computed(
+	() =>
+		!embeddedCanvas.value &&
+		nodeCreatorStore.isReplacingFromSetupPanel &&
+		focusPanelStore.focusPanelActive,
+);
 
 const nodeCreatorInlineStyle = computed(() => {
 	const rightPosition = getRightOffset();
 	return {
-		top: `${bannersStore.bannersHeight + uiStore.headerHeight}px`,
-		right: `${rightPosition}px`,
+		top: `${getTopOffset()}px`,
+		'--node-creator--right': `${rightPosition}px`,
 	};
 });
 
-function getRightOffset() {
-	if (chatPanelStore.isOpen) {
-		return chatPanelStore.width;
+function getTopOffset() {
+	if (embeddedCanvas.value) {
+		return embeddedCanvasTop.value;
 	}
 
-	return 0;
+	return settingsStore.isCanvasOnly ? 0 : bannersStore.bannersHeight + uiStore.headerHeight;
+}
+
+function getRightOffset() {
+	const chatOffset = chatPanelStore.isOpen ? chatPanelStore.width : 0;
+
+	return isBesideFocusPanel.value ? chatOffset + focusPanelStore.focusPanelWidth : chatOffset;
 }
 
 function onMouseUpOutside() {
@@ -113,12 +142,18 @@ function onDrop(event: DragEvent) {
 	}
 }
 
+const { fetchConfig: fetchAiGatewayConfig } = useAiGateway();
+
+onMounted(() => {
+	void fetchAiGatewayConfig();
+});
+
 watch(
 	() => props.active,
 	(isActive) => {
 		if (!isActive) {
-			setShowScrim(false);
 			resetViewStacks();
+			consumePendingInitialViewStack();
 		}
 	},
 );
@@ -127,7 +162,6 @@ watch(
 watch(viewStacksLength, (value) => {
 	if (value === 0) {
 		emit('closeNodeCreator');
-		setShowScrim(false);
 	}
 });
 
@@ -135,19 +169,19 @@ registerKeyHook('NodeCreatorCloseEscape', {
 	keyboardKeys: ['Escape'],
 	handler: () => emit('closeNodeCreator'),
 });
-registerKeyHook('NodeCreatorCloseTab', {
-	keyboardKeys: ['Tab'],
-	handler: () => emit('closeNodeCreator'),
-});
+
+// A computed tracks every store the generator reads, including type availability
+// policies that load after this component mounts.
+const mergedNodesAndActions = computed(() =>
+	generateMergedNodesAndActions(
+		useNodeTypesStore().visibleNodeTypes,
+		useCredentialsStore().httpOnlyCredentialTypes,
+	),
+);
 
 watch(
-	() => ({
-		httpOnlyCredentials: useCredentialsStore().httpOnlyCredentialTypes,
-		nodeTypes: useNodeTypesStore().visibleNodeTypes,
-	}),
-	({ nodeTypes, httpOnlyCredentials }) => {
-		const { actions, mergedNodes } = generateMergedNodesAndActions(nodeTypes, httpOnlyCredentials);
-
+	mergedNodesAndActions,
+	({ actions, mergedNodes }) => {
 		setActions(actions);
 		setMergeNodes(mergedNodes);
 	},
@@ -161,7 +195,14 @@ onBeforeUnmount(() => {
 
 onClickOutside(
 	nodeCreator,
-	() => {
+	(event) => {
+		// vueuse checks `ignore` only on pointerdown, which a layer can stop (the restricted node popover does).
+		if (
+			event.target instanceof Element &&
+			event.target.closest(OUTSIDE_CLICK_WHITELIST.join(', '))
+		) {
+			return;
+		}
 		emit('closeNodeCreator');
 	},
 	{ ignore: OUTSIDE_CLICK_WHITELIST },
@@ -170,25 +211,20 @@ onClickOutside(
 
 <template>
 	<div>
-		<aside
-			:class="{
-				[$style.nodeCreatorScrim]: true,
-				[$style.active]: showScrim,
-			}"
-		/>
+		<aside :class="$style.nodeCreatorScrim" />
 		<N8nIconButton
+			variant="outline"
 			v-if="active"
 			:class="$style.close"
-			type="secondary"
 			icon="x"
-			aria-label="Close Node Creator"
+			:aria-label="i18n.baseText('nodeCreator.close')"
 			@click="emit('closeNodeCreator')"
 		/>
 		<SlideTransition>
 			<div
 				v-if="active"
 				ref="nodeCreator"
-				:class="{ [$style.nodeCreator]: true }"
+				:class="{ [$style.nodeCreator]: true, [$style.besideFocusPanel]: isBesideFocusPanel }"
 				:style="nodeCreatorInlineStyle"
 				data-test-id="node-creator"
 				@dragover="onDragOver"
@@ -196,26 +232,39 @@ onClickOutside(
 				@mousedown="onMouseDown"
 				@mouseup="onMouseUp"
 			>
-				<NodesListPanel @node-type-selected="onNodeTypeSelected" />
+				<NodesListPanel
+					@node-type-selected="onNodeTypeSelected"
+					@empty-group-selected="emit('emptyGroupSelected')"
+				/>
 			</div>
 		</SlideTransition>
 	</div>
 </template>
 
 <style module lang="scss">
+@use '@/app/css/variables' as *;
+
 :global(strong) {
-	font-weight: var(--font-weight--bold);
+	font-weight: var(--font-weight--medium);
 }
 .nodeCreator {
-	--node-creator-width: #{$node-creator-width};
-	--node--icon--color: var(--color--text);
+	--node-creator--width: #{$node-creator-width};
+	--node-creator--icon--color: var(--node--icon--color--neutral);
 	position: fixed;
 	top: $header-height;
 	bottom: 0;
-	right: 0;
-	z-index: var(--z-index-node-creator);
-	width: var(--node-creator-width);
+	right: var(--node-creator--right, 0);
+	z-index: var(--node-creator--z);
+	width: var(--node-creator--width);
 	color: $node-creator-text-color;
+
+	// Never push the creator past the app sidebar on a narrow window.
+	&.besideFocusPanel {
+		right: min(
+			var(--node-creator--right),
+			calc(100vw - var(--node-creator--width) - #{$sidebar-width})
+		);
+	}
 }
 
 .nodeCreatorScrim {
@@ -237,7 +286,7 @@ onClickOutside(
 
 .close {
 	position: absolute;
-	z-index: calc(var(--z-index-node-creator) + 1);
+	z-index: calc(var(--node-creator--z) + 1);
 	top: var(--spacing--xs);
 	right: var(--spacing--xs);
 	background: transparent;
@@ -247,7 +296,7 @@ onClickOutside(
 
 @media screen and (max-width: #{$node-creator-width + $sidebar-width}) {
 	.nodeCreator {
-		--node-creator-width: calc(100vw - #{$sidebar-width});
+		--node-creator--width: calc(100vw - #{$sidebar-width});
 	}
 
 	.close {

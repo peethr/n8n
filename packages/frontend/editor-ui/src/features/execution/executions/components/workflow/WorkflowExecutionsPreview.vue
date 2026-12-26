@@ -1,27 +1,38 @@
 <script lang="ts" setup>
 import WorkflowExecutionAnnotationPanel from './WorkflowExecutionAnnotationPanel.ee.vue';
 import WorkflowExecutionAnnotationTags from './WorkflowExecutionAnnotationTags.ee.vue';
-import WorkflowPreview from '@/components/WorkflowPreview.vue';
-import { useExecutionDebugging } from '../../composables/useExecutionDebugging';
-import type { IExecutionUIData } from '../../composables/useExecutionHelpers';
-import { useExecutionHelpers } from '../../composables/useExecutionHelpers';
+import ExecutionPreviewHeader from './ExecutionPreviewHeader.vue';
+import ExecutionPreviewHost from './ExecutionPreviewHost.vue';
+import ExecutionRunBy from '@/features/execution/executions/components/ExecutionRunBy.vue';
+import {
+	executionStarter,
+	type ExecutionStarter,
+} from '@/features/execution/executions/executionStarter';
+import { createExecutionDataId, useExecutionDataStore } from '@/app/stores/executionData.store';
+import type { IExecutionUIData } from '@/features/execution/executions/composables/useExecutionHelpers';
+import { useExecutionHelpers } from '@/features/execution/executions/composables/useExecutionHelpers';
+import type { ExecutionRetryMode } from '@/features/execution/executions/executions.types';
 import { useI18n } from '@n8n/i18n';
-import { useToast } from '@/composables/useToast';
-import { useMessage } from '@/composables/useMessage';
-import { EnterpriseEditionFeature, MODAL_CONFIRM, VIEWS } from '@/constants';
+import { useToast } from '@n8n/composables/useToast';
+import { EnterpriseEditionFeature } from '@/app/constants';
+import { VIEWS } from '@n8n/frontend-constants/views';
+import { useInjectWorkflowId } from '@/app/composables/useInjectWorkflowId';
 import { getResourcePermissions } from '@n8n/permissions';
-import { useSettingsStore } from '@/stores/settings.store';
-import { useWorkflowsStore } from '@/stores/workflows.store';
+import { useSettingsStore } from '@n8n/stores/settings.store';
+import { useWorkflowsListStore } from '@/app/stores/workflowsList.store';
 import type { AnnotationVote, ExecutionSummary } from 'n8n-workflow';
-import { computed, ref } from 'vue';
-import { useRoute } from 'vue-router';
-import { useExecutionsStore } from '../../executions.store';
+import { computed } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { useExecutionsStore } from '@/features/execution/executions/executions.store';
+import { useEvaluationsWizardSidepanelStore } from '@/features/ai/evaluation.ee/wizardSidepanel.store';
+import { useAddExecutionToDataset } from '@/features/ai/evaluation.ee/composables/useAddExecutionToDataset';
+import { useInstanceAiReady } from '@/features/ai/instanceAi/composables/useInstanceAiAvailability';
+import { useFixExecutionWithAssistant } from '@/features/execution/executions/composables/useFixExecutionWithAssistant';
+import { isFailedExecutionStatus } from '@/features/execution/executions/executions.utils';
+import { useSelfHealingEntry } from '@/features/shared/selfHealing/useSelfHealingEntry';
+import { useSelfHealingStatus } from '@/features/shared/selfHealing/useSelfHealingStatus';
 
-import { ElDropdown, ElDropdownItem, ElDropdownMenu } from 'element-plus';
-import { N8nButton, N8nIconButton, N8nSpinner, N8nText } from '@n8n/design-system';
-import VoteButtons from './VoteButtons.vue';
-
-type RetryDropdownRef = InstanceType<typeof ElDropdown>;
+import { N8nButton, N8nSpinner, N8nText } from '@n8n/design-system';
 
 const props = defineProps<{
 	execution?: ExecutionSummary;
@@ -34,50 +45,96 @@ const emit = defineEmits<{
 }>();
 
 const route = useRoute();
+const router = useRouter();
 const locale = useI18n();
 const { showError } = useToast();
 
 const executionHelpers = useExecutionHelpers();
-const message = useMessage();
-const executionDebugging = useExecutionDebugging();
-const workflowsStore = useWorkflowsStore();
+const workflowsListStore = useWorkflowsListStore();
 const settingsStore = useSettingsStore();
-const retryDropdownRef = ref<RetryDropdownRef | null>(null);
-const workflowId = computed(() => route.params.name as string);
+const executionsStore = useExecutionsStore();
+const evaluationsWizardStore = useEvaluationsWizardSidepanelStore();
+const workflowId = useInjectWorkflowId();
 const workflowPermissions = computed(
-	() => getResourcePermissions(workflowsStore.getWorkflowById(workflowId.value)?.scopes).workflow,
+	() =>
+		getResourcePermissions(workflowsListStore.getWorkflowById(workflowId.value)?.scopes).workflow,
+);
+const executionPermissions = computed(
+	() =>
+		getResourcePermissions(workflowsListStore.getWorkflowById(workflowId.value)?.scopes).execution,
 );
 const executionId = computed(() => route.params.executionId as string);
 const nodeId = computed(() => route.params.nodeId as string);
 const executionUIDetails = computed<IExecutionUIData | null>(() =>
 	props.execution ? executionHelpers.getUIDetails(props.execution) : null,
 );
-const debugButtonData = computed(() =>
-	props.execution?.status === 'success'
-		? {
-				text: locale.baseText('executionsList.debug.button.copyToEditor'),
-				type: 'secondary' as const,
-			}
-		: {
-				text: locale.baseText('executionsList.debug.button.debugInEditor'),
-				type: 'primary' as const,
-			},
+
+const { isFeatureEnabled: isAddToDatasetFeatureEnabled } = useAddExecutionToDataset(workflowId);
+
+const assistantReady = useInstanceAiReady();
+const { fixWithAssistant } = useFixExecutionWithAssistant('execution_preview');
+const { openInboxFix } = useSelfHealingEntry();
+const { getExecutionStatus } = useSelfHealingStatus();
+const isFailed = computed(
+	() => !!props.execution && isFailedExecutionStatus(props.execution.status),
 );
-const isRetriable = computed(
-	() => !!props.execution && executionHelpers.isExecutionRetriable(props.execution),
+// The sidebar fetches the statuses of the failed executions that it lists.
+const fixStatus = computed(() =>
+	props.execution ? getExecutionStatus(props.execution.id) : undefined,
 );
+
+async function onFixWithAssistant() {
+	if (!props.execution) return;
+	await fixWithAssistant(props.execution);
+}
+
+async function onViewFix() {
+	if (!props.execution) return;
+	await openInboxFix({
+		source: 'execution_preview_header',
+		target: fixStatus.value,
+		workflowId: props.execution.workflowId,
+		executionId: props.execution.id,
+	});
+}
+
+const showAddToDataset = computed(
+	() =>
+		isAddToDatasetFeatureEnabled.value &&
+		props.execution?.status === 'success' &&
+		// Don't offer to add an evaluation run back into the dataset it came from.
+		props.execution?.mode !== 'evaluation',
+);
+
+// Seed a new test case from this execution and navigate to the editor. The
+// Tests panel is opened editor-side (NodeView) off the pending seed, so the
+// handoff survives the route change instead of relying on focus-panel state set
+// here, on a route that never renders the panel.
+async function onAddToDatasetClick() {
+	if (!props.execution) return;
+	try {
+		const full = await executionsStore.fetchExecution(props.execution.id);
+		if (!full) return;
+		evaluationsWizardStore.setPendingSeedExecution(full);
+		await router.push({ name: VIEWS.WORKFLOW, params: { workflowId: workflowId.value } });
+	} catch (error) {
+		showError(error, locale.baseText('evaluations.tests.seedFromExecution.error'));
+	}
+}
 
 const isAnnotationEnabled = computed(
 	() => settingsStore.isEnterpriseFeatureEnabled[EnterpriseEditionFeature.AdvancedExecutionFilters],
 );
 
-const hasAnnotation = computed(
-	() =>
-		!!props.execution?.annotation &&
-		(props.execution?.annotation.vote || props.execution?.annotation.tags.length > 0),
-);
-
-const executionsStore = useExecutionsStore();
+// The server names who started the execution, so the header does not need the list entry.
+// `null` means no account started it: the header names the source. Other code puts
+// executions in this store without `runBy` (for example the last successful run).
+// Such an entry shows nothing, because a source label could be false for it.
+const runBy = computed<ExecutionStarter | undefined>(() => {
+	const execution = useExecutionDataStore(createExecutionDataId(executionId.value)).execution;
+	if (execution?.runBy === undefined) return undefined;
+	return executionStarter(execution.runBy ?? undefined, execution.mode);
+});
 
 const activeExecution = computed(() => {
 	return executionsStore.activeExecution as ExecutionSummary & {
@@ -85,33 +142,15 @@ const activeExecution = computed(() => {
 	};
 });
 
-const vote = computed(() => activeExecution.value?.annotation?.vote || null);
-
-async function onDeleteExecution(): Promise<void> {
-	// Prepend the message with a note about annotations if they exist
-	const confirmationText = [
-		hasAnnotation.value && locale.baseText('executionDetails.confirmMessage.annotationsNote'),
-		locale.baseText('executionDetails.confirmMessage.message'),
-	]
-		.filter(Boolean)
-		.join(' ');
-
-	const deleteConfirmed = await message.confirm(
-		confirmationText,
-		locale.baseText('executionDetails.confirmMessage.headline'),
-		{
-			type: 'warning',
-			confirmButtonText: locale.baseText('executionDetails.confirmMessage.confirmButtonText'),
-			cancelButtonText: '',
-		},
-	);
-	if (deleteConfirmed !== MODAL_CONFIRM) {
-		return;
+// The store updates `activeExecution` after a vote, so the header shows its annotation.
+const headerExecution = computed(() => {
+	if (!props.execution || activeExecution.value?.id !== props.execution.id) {
+		return props.execution;
 	}
-	emit('deleteCurrentExecution');
-}
+	return { ...props.execution, annotation: activeExecution.value.annotation };
+});
 
-function handleRetryClick(command: string) {
+function onRetry(command: ExecutionRetryMode) {
 	if (props.execution) {
 		emit('retryExecution', { execution: props.execution, command });
 	}
@@ -121,26 +160,17 @@ function handleStopClick() {
 	emit('stopExecution');
 }
 
-function onRetryButtonBlur(event: FocusEvent) {
-	// Hide dropdown when clicking outside of current document
-	if (retryDropdownRef.value && event.relatedTarget === null) {
-		retryDropdownRef.value.handleClose();
-	}
-}
-
-const onVoteClick = async (voteValue: AnnotationVote) => {
+async function onVote(vote: AnnotationVote | null) {
 	if (!activeExecution.value) {
 		return;
 	}
 
-	const voteToSet = voteValue === vote.value ? null : voteValue;
-
 	try {
-		await executionsStore.annotateExecution(activeExecution.value.id, { vote: voteToSet });
+		await executionsStore.annotateExecution(activeExecution.value.id, { vote });
 	} catch (e) {
 		showError(e, 'executionAnnotationView.vote.error');
 	}
-};
+}
 </script>
 
 <template>
@@ -148,21 +178,21 @@ const onVoteClick = async (voteValue: AnnotationVote) => {
 		<N8nText :class="$style.newMessage" color="text-light">
 			{{ locale.baseText('executionDetails.newMessage') }}
 		</N8nText>
-		<N8nButton class="mt-l" type="tertiary" @click="handleStopClick">
+		<N8nButton variant="outline" class="mt-l" @click="handleStopClick">
 			{{ locale.baseText('executionsList.stopExecution') }}
 		</N8nButton>
 	</div>
 	<div v-else-if="executionUIDetails?.name === 'running'" :class="$style.runningInfo">
-		<div :class="$style.spinner">
-			<N8nSpinner type="ring" />
+		<div>
+			<N8nSpinner type="brand" size="xxlarge" />
 		</div>
 		<N8nText :class="$style.runningMessage" color="text-light">
 			{{ locale.baseText('executionDetails.runningMessage') }}
 		</N8nText>
 		<N8nButton
+			variant="outline"
 			data-test-id="stop-execution"
 			class="mt-l"
-			type="tertiary"
 			:disabled="!workflowPermissions.execute"
 			@click="handleStopClick"
 		>
@@ -170,169 +200,69 @@ const onVoteClick = async (voteValue: AnnotationVote) => {
 		</N8nButton>
 	</div>
 	<div v-else-if="executionUIDetails" :class="$style.previewContainer">
-		<div
-			v-if="execution"
-			:class="$style.executionDetails"
-			:data-test-id="`execution-preview-details-${executionId}`"
+		<ExecutionPreviewHeader
+			v-if="headerExecution"
+			:execution="headerExecution"
+			:workflow-permissions="workflowPermissions"
+			:execution-permissions="executionPermissions"
+			@retry="onRetry"
+			@delete="emit('deleteCurrentExecution')"
+			@stop="handleStopClick"
+			@vote="onVote"
 		>
-			<div :class="$style.executionDetailsLeft">
-				<div :class="$style.executionTitle">
-					<N8nText size="large" color="text-dark" :bold="true" data-test-id="execution-time">{{
-						executionUIDetails?.startTime
-					}}</N8nText
-					><VoteButtons
-						v-if="isAnnotationEnabled && execution"
-						data-test-id="execution-preview-vote-buttons"
-						:vote="vote"
-						:class="$style.voteButtons"
-						@vote-click="onVoteClick"
-					/>
-				</div>
-				<div :class="$style.executionDetailsInfo">
-					<N8nSpinner
-						v-if="executionUIDetails?.name === 'running'"
-						size="small"
-						:class="[$style.spinner, 'mr-4xs']"
-					/>
-					<N8nText
-						size="medium"
-						:class="[$style.status, $style[executionUIDetails.name]]"
-						data-test-id="execution-preview-label"
-					>
-						{{ executionUIDetails.label }}
-					</N8nText>
-					{{ ' ' }}
-					<N8nText
-						v-if="executionUIDetails?.showTimestamp === false"
-						color="text-base"
-						size="medium"
-					>
-						| ID#{{ execution.id }}
-					</N8nText>
-					<N8nText
-						v-else-if="executionUIDetails.name === 'running'"
-						color="text-base"
-						size="medium"
-					>
-						{{
-							locale.baseText('executionDetails.runningTimeRunning', {
-								interpolate: { time: executionUIDetails?.runningTime },
-							})
-						}}
-						| ID#{{ execution.id }}
-					</N8nText>
-					<N8nText
-						v-else-if="executionUIDetails.name !== 'waiting'"
-						color="text-base"
-						size="medium"
-						data-test-id="execution-preview-id"
-					>
-						{{
-							locale.baseText('executionDetails.runningTimeFinished', {
-								interpolate: { time: executionUIDetails?.runningTime ?? 'unknown' },
-							})
-						}}
-						| ID#{{ execution.id }}
-					</N8nText>
-				</div>
-				<div v-if="execution.mode === 'retry'" :class="$style.executionDetailsRetry">
-					<N8nText color="text-base" size="small">
-						{{ locale.baseText('executionDetails.retry') }}
-						<RouterLink
-							:class="$style.executionLink"
-							:to="{
-								name: VIEWS.EXECUTION_PREVIEW,
-								params: {
-									workflowId: execution.workflowId,
-									executionId: execution.retryOf,
-								},
-							}"
-						>
-							#{{ execution.retryOf }}
-						</RouterLink>
-					</N8nText>
-				</div>
-				<WorkflowExecutionAnnotationTags
-					v-if="isAnnotationEnabled && execution"
-					:execution="execution"
-				/>
-			</div>
-
-			<div :class="$style.actions">
-				<RouterLink
-					:to="{
-						name: VIEWS.EXECUTION_DEBUG,
-						params: {
-							name: execution.workflowId,
-							executionId: execution.id,
-						},
-					}"
+			<template v-if="runBy" #statusDetails>
+				<ExecutionRunBy :run-by="runBy" data-test-id="execution-preview-agent-run" />
+			</template>
+			<template v-if="isAnnotationEnabled" #tags>
+				<WorkflowExecutionAnnotationTags :execution="headerExecution" />
+			</template>
+			<template #actions>
+				<!-- A ready fix replaces "Fix with Assistant", so the two never show together. -->
+				<N8nButton
+					v-if="isFailed && fixStatus"
+					variant="outline"
+					size="medium"
+					icon="inbox"
+					data-test-id="execution-preview-view-fix-button"
+					data-attr="execution-preview-view-fix-button"
+					@click="onViewFix"
 				>
-					<N8nButton
-						size="medium"
-						:type="debugButtonData.type"
-						:class="$style.debugLink"
-						:disabled="!workflowPermissions.update"
-					>
-						<span
-							data-test-id="execution-debug-button"
-							@click="executionDebugging.handleDebugLinkClick"
-							>{{ debugButtonData.text }}</span
-						>
-					</N8nButton>
-				</RouterLink>
-
-				<ElDropdown
-					v-if="isRetriable"
-					ref="retryDropdown"
-					trigger="click"
-					@command="handleRetryClick"
+					{{ locale.baseText('executionsList.selfHealing.viewFix') }}
+				</N8nButton>
+				<N8nButton
+					v-else-if="isFailed && assistantReady"
+					variant="outline"
+					size="medium"
+					icon="n8n-assistant"
+					data-test-id="execution-preview-fix-with-assistant-button"
+					data-attr="execution-preview-fix-with-assistant-button"
+					@click="onFixWithAssistant"
 				>
-					<span class="retry-button">
-						<N8nIconButton
-							size="medium"
-							type="tertiary"
-							:title="locale.baseText('executionsList.retryExecution')"
-							:disabled="!workflowPermissions.update"
-							icon="redo-2"
-							data-test-id="execution-preview-retry-button"
-							@blur="onRetryButtonBlur"
-						/>
-					</span>
-					<template #dropdown>
-						<ElDropdownMenu>
-							<ElDropdownItem command="current-workflow">
-								{{ locale.baseText('executionsList.retryWithCurrentlySavedWorkflow') }}
-							</ElDropdownItem>
-							<ElDropdownItem command="original-workflow">
-								{{ locale.baseText('executionsList.retryWithOriginalWorkflow') }}
-							</ElDropdownItem>
-						</ElDropdownMenu>
-					</template>
-				</ElDropdown>
+					{{ locale.baseText('executionsList.fixWithAssistant') }}
+				</N8nButton>
+				<N8nButton
+					v-if="showAddToDataset"
+					variant="outline"
+					size="medium"
+					icon="list-plus"
+					:disabled="!workflowPermissions.update"
+					data-test-id="execution-preview-add-to-dataset-button"
+					@click="onAddToDatasetClick"
+				>
+					{{ locale.baseText('evaluations.addToDataset.button.label') }}
+				</N8nButton>
 
 				<WorkflowExecutionAnnotationPanel
 					v-if="isAnnotationEnabled && activeExecution"
 					:execution="activeExecution"
 				/>
+			</template>
+		</ExecutionPreviewHeader>
 
-				<N8nIconButton
-					:title="locale.baseText('executionDetails.deleteExecution')"
-					:disabled="!workflowPermissions.update"
-					icon="trash-2"
-					size="medium"
-					type="tertiary"
-					data-test-id="execution-preview-delete-button"
-					@click="onDeleteExecution"
-				/>
-			</div>
-		</div>
-		<WorkflowPreview
-			:key="executionId"
-			mode="execution"
-			loader-type="spinner"
+		<ExecutionPreviewHost
+			:class="$style.previewHost"
+			:workflow-id="workflowId"
 			:execution-id="executionId"
-			:execution-mode="execution?.mode || ''"
 			:node-id="nodeId"
 		/>
 	</div>
@@ -340,67 +270,15 @@ const onVoteClick = async (voteValue: AnnotationVote) => {
 
 <style module lang="scss">
 .previewContainer {
-	position: relative;
+	display: flex;
+	flex-direction: column;
 	height: 100%;
 	overflow: hidden;
 }
 
-.executionDetails {
-	position: absolute;
-	padding: var(--spacing--md);
-	width: 100%;
-	display: flex;
-	justify-content: space-between;
-	align-items: flex-start;
-	transition: all 150ms ease-in-out;
-	pointer-events: none;
-
-	> div:last-child {
-		display: flex;
-		align-items: center;
-	}
-
-	& * {
-		pointer-events: all;
-	}
-}
-
-.executionDetailsLeft {
-	display: flex;
-	flex-direction: column;
-	gap: var(--spacing--5xs);
-}
-
-.executionTitle {
-	display: flex;
-	align-items: center;
-	gap: var(--spacing--3xs);
-}
-
-.voteButtons {
-	margin-bottom: 2px;
-}
-
-.spinner {
-	div div {
-		width: 30px;
-		height: 30px;
-		border-width: 2px;
-	}
-}
-
-.running,
-.spinner {
-	color: var(--color--warning);
-}
-.waiting {
-	color: var(--color--secondary);
-}
-.success {
-	color: var(--color--success);
-}
-.error {
-	color: var(--color--danger);
+.previewHost {
+	flex: 1;
+	min-height: 0;
 }
 
 .newInfo,
@@ -416,37 +294,5 @@ const onVoteClick = async (voteValue: AnnotationVote) => {
 	width: 240px;
 	margin-top: var(--spacing--lg);
 	text-align: center;
-}
-
-.debugLink {
-	a > span {
-		display: block;
-		padding: var(--button--padding--vertical, var(--spacing--xs))
-			var(--button--padding--horizontal, var(--spacing--md));
-	}
-}
-
-.actions {
-	display: flex;
-	gap: var(--spacing--2xs);
-}
-
-.highlightDataButton {
-	height: 30px;
-	width: 30px;
-}
-
-.highlightDataButtonActive {
-	width: auto;
-}
-
-.highlightDataButtonOpen {
-	color: var(--color--primary);
-	background-color: var(--button--color--background--secondary--hover);
-	border-color: var(--button--border-color--secondary--hover-active-focus);
-}
-
-.badge {
-	border: 0;
 }
 </style>

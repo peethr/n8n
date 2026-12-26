@@ -11,6 +11,7 @@ import type {
 	AddedNodeConnection,
 	AddedNodesAndConnections,
 	INodeCreateElement,
+	INodeUi,
 	IUpdateInformation,
 	LabelCreateElement,
 	NodeCreateElement,
@@ -21,10 +22,10 @@ import {
 	AI_CATEGORY_LANGUAGE_MODELS,
 	BASIC_CHAIN_NODE_TYPE,
 	CHAT_TRIGGER_NODE_TYPE,
+	isNodeCreatorOpenFromConnection,
 	MANUAL_TRIGGER_NODE_TYPE,
-	NODE_CREATOR_OPEN_SOURCES,
+	MESSAGE_AN_AGENT_NODE_TYPE,
 	NO_OP_NODE_TYPE,
-	OPEN_AI_ASSISTANT_NODE_TYPE,
 	OPEN_AI_NODE_MESSAGE_ASSISTANT_TYPE,
 	OPEN_AI_NODE_TYPE,
 	QA_CHAIN_NODE_TYPE,
@@ -33,30 +34,34 @@ import {
 	STICKY_NODE_TYPE,
 	TRIGGER_NODE_CREATOR_VIEW,
 	WEBHOOK_NODE_TYPE,
-} from '@/constants';
+} from '@/app/constants';
 
 import type { BaseTextKey } from '@n8n/i18n';
-import type { Telemetry } from '@/plugins/telemetry';
+import type { Telemetry } from '@/app/plugins/telemetry';
 import { useNodeCreatorStore } from '@/features/shared/nodeCreator/nodeCreator.store';
-import { useWorkflowsStore } from '@/stores/workflows.store';
-import { useNodeTypesStore } from '@/stores/nodeTypes.store';
-import { useExternalHooks } from '@/composables/useExternalHooks';
+import { injectWorkflowDocumentStore } from '@/app/stores/workflowDocument.store';
+import { useWorkflowEngineV2Compatibility } from '@/app/composables/useWorkflowEngineV2Compatibility';
+import { useNodeTypesStore } from '@/app/stores/nodeTypes.store';
+import { useUIStore } from '@/app/stores/ui.store';
+import { useExternalHooks } from '@/app/composables/useExternalHooks';
 
-import { sortNodeCreateElements, transformNodeType } from '../nodeCreator.utils';
+import {
+	removePreviewToken,
+	sortNodeCreateElements,
+	transformNodeType,
+	isNodeItemRestricted,
+} from '../nodeCreator.utils';
 import { useI18n } from '@n8n/i18n';
-import { useCanvasStore } from '@/stores/canvas.store';
-import { injectWorkflowState } from '@/composables/useWorkflowState';
+import { PUSH_NODES_OFFSET } from '@/app/utils/nodeViewUtils';
+import { CHANGE_ACTION } from '@/app/stores/workflowDocument/types';
 
 export const useActions = () => {
-	const workflowState = injectWorkflowState();
+	const workflowDocumentStore = injectWorkflowDocumentStore();
+	const { isNodeTypeIncompatible } = useWorkflowEngineV2Compatibility();
 	const nodeCreatorStore = useNodeCreatorStore();
 	const nodeTypesStore = useNodeTypesStore();
+	const uiStore = useUIStore();
 	const i18n = useI18n();
-	const singleNodeOpenSources = [
-		NODE_CREATOR_OPEN_SOURCES.PLUS_ENDPOINT,
-		NODE_CREATOR_OPEN_SOURCES.NODE_CONNECTION_ACTION,
-		NODE_CREATOR_OPEN_SOURCES.NODE_CONNECTION_DROP,
-	];
 
 	const actionsCategoryLocales = computed(() => {
 		return {
@@ -214,7 +219,7 @@ export const useActions = () => {
 		actionData: NodeCreateElement,
 	): NodeTypeSelectedPayload {
 		const result: NodeTypeSelectedPayload = {
-			type: actionData.key,
+			type: removePreviewToken(actionData.key),
 		};
 
 		if (typeof actionData.resource === 'string' || typeof actionData.operation === 'string') {
@@ -246,17 +251,15 @@ export const useActions = () => {
 
 	function shouldPrependManualTrigger(addedNodes: AddedNode[]): boolean {
 		const { selectedView, openSource } = useNodeCreatorStore();
-		const { workflowTriggerNodes } = useWorkflowsStore();
 		const hasTrigger = addedNodes.some((node) => useNodeTypesStore().isTriggerNode(node.type));
-		const workflowContainsTrigger = workflowTriggerNodes.length > 0;
+		const workflowContainsTrigger = workflowDocumentStore.value.workflowTriggerNodes.length > 0;
 		const isTriggerPanel = selectedView === TRIGGER_NODE_CREATOR_VIEW;
 		const onlyStickyNodes = addedNodes.every((node) => node.type === STICKY_NODE_TYPE);
 
-		// If the node creator was opened from the plus endpoint, node connection action, or node connection drop
-		// then we do not want to append the manual trigger
-		const isSingleNodeOpenSource = singleNodeOpenSources.includes(openSource);
+		// Connection-based openings already have a source node, so do not prepend a trigger.
+		const isAddingFromConnection = isNodeCreatorOpenFromConnection(openSource);
 		return (
-			!isSingleNodeOpenSource &&
+			!isAddingFromConnection &&
 			!hasTrigger &&
 			!workflowContainsTrigger &&
 			isTriggerPanel &&
@@ -267,21 +270,22 @@ export const useActions = () => {
 		const COMPATIBLE_CHAT_NODES = [
 			QA_CHAIN_NODE_TYPE,
 			AGENT_NODE_TYPE,
+			MESSAGE_AN_AGENT_NODE_TYPE,
 			BASIC_CHAIN_NODE_TYPE,
-			OPEN_AI_ASSISTANT_NODE_TYPE,
 			OPEN_AI_NODE_MESSAGE_ASSISTANT_TYPE,
 		];
 
 		const isCompatibleNode = addedNodes.some((node) => COMPATIBLE_CHAT_NODES.includes(node.type));
 		if (!isCompatibleNode) return false;
+		if (nodeTypesStore.isNodeTypeUnavailable(CHAT_TRIGGER_NODE_TYPE)) return false;
+		const allNodes = workflowDocumentStore.value.allNodes;
 
-		const { allNodes } = useWorkflowsStore();
 		return allNodes.filter((x) => x.type !== MANUAL_TRIGGER_NODE_TYPE).length === 0;
 	}
 
 	// AI-226: Prepend LLM Chain node when adding a language model
 	function shouldPrependLLMChain(addedNodes: AddedNode[]): boolean {
-		const canvasHasAINodes = useCanvasStore().aiNodes.length > 0;
+		const canvasHasAINodes = workflowDocumentStore.value.aiNodes.length > 0;
 		if (canvasHasAINodes) return false;
 
 		return addedNodes.some((node) => {
@@ -292,8 +296,31 @@ export const useActions = () => {
 		});
 	}
 
+	/**
+	 * Returns the trigger the node creator was opened from when connecting to
+	 * an existing node (e.g. dragging a connection out of a trigger's output),
+	 * or undefined if the creator wasn't opened in that context, the
+	 * last-interacted-with node isn't a trigger, or a node-replacement is in
+	 * progress (the "last interacted" node there is the one being removed).
+	 */
+	function getConnectionTriggerNode(): INodeUi | undefined {
+		if (nodeCreatorStore.openingContext === 'replacement') return undefined;
+
+		const nodeId = uiStore.lastInteractedWithNodeId;
+		const node = nodeId ? workflowDocumentStore.value.getNodeById(nodeId) : undefined;
+
+		return node && nodeTypesStore.isTriggerNode(node.type) ? node : undefined;
+	}
+
 	function getAddedNodesAndConnections(addedNodes: AddedNode[]): AddedNodesAndConnections {
-		if (addedNodes.length === 0) {
+		// Every insert path ends here — click, Enter, drag, the "no results" links, actions mode —
+		// so this is where a restricted or engine-incompatible type is refused.
+		if (
+			addedNodes.length === 0 ||
+			addedNodes.some(
+				(node) => isNodeItemRestricted(node.type) || isNodeTypeIncompatible(node.type),
+			)
+		) {
 			return { nodes: [], connections: [] };
 		}
 
@@ -306,7 +333,17 @@ export const useActions = () => {
 			nodeToAutoOpen.openDetail = true;
 		}
 
-		if (shouldPrependLLMChain(addedNodes) || shouldPrependChatTrigger(addedNodes)) {
+		// If the node creator was opened by connecting from an existing trigger,
+		// that trigger should receive the connection instead of prepending a
+		// duplicate Chat Trigger. The LLM Chain prepend still runs regardless:
+		// a language model node can't take a Main connection from the existing
+		// trigger anyway, so it always needs its own Chat Trigger + Chain wrapper.
+		const isConnectingToExistingTrigger = !!getConnectionTriggerNode();
+
+		if (
+			shouldPrependLLMChain(addedNodes) ||
+			(!isConnectingToExistingTrigger && shouldPrependChatTrigger(addedNodes))
+		) {
 			if (shouldPrependLLMChain(addedNodes)) {
 				addedNodes.unshift({ type: CHAIN_LLM_LANGCHAIN_NODE_TYPE, isAutoAdd: true });
 				connections.push({
@@ -346,6 +383,8 @@ export const useActions = () => {
 					nodes.push({
 						type: NO_OP_NODE_TYPE,
 						isAutoAdd: true,
+						placeholder: true,
+						positionOffset: [0, PUSH_NODES_OFFSET],
 						name: i18n.baseText('nodeView.replaceMe'),
 					});
 					connections.push(
@@ -363,26 +402,50 @@ export const useActions = () => {
 			}
 		});
 
-		return { nodes, connections };
+		// Skip auto-added nodes the instance does not load or engine v2 does not run, and their
+		// connections. The picked node is then added alone.
+		const keptIndexes = nodes.flatMap((node, index) =>
+			node.isAutoAdd &&
+			(nodeTypesStore.isNodeTypeUnavailable(node.type) || isNodeTypeIncompatible(node.type))
+				? []
+				: [index],
+		);
+		const keptNodes = keptIndexes.map((index) => nodes[index]);
+		// The alias rename can bring in a type that engine v2 doesn't run.
+		if (keptNodes.some((node) => isNodeTypeIncompatible(node.type))) {
+			return { nodes: [], connections: [] };
+		}
+		return {
+			nodes: keptNodes,
+			connections: connections.flatMap(({ from, to }) => {
+				const fromIndex = keptIndexes.indexOf(from.nodeIndex);
+				const toIndex = keptIndexes.indexOf(to.nodeIndex);
+				if (fromIndex === -1 || toIndex === -1) return [];
+				return [{ from: { ...from, nodeIndex: fromIndex }, to: { ...to, nodeIndex: toIndex } }];
+			}),
+		};
 	}
 
-	// Hook into addNode action to set the last node parameters, adjust default name and track the action selected
 	function setAddedNodeActionParameters(
 		action: IUpdateInformation,
 		telemetry?: Telemetry,
 		rootView = '',
 	) {
-		const { $onAction: onWorkflowStoreAction } = useWorkflowsStore();
-		const storeWatcher = onWorkflowStoreAction(({ name, after, args }) => {
-			if (name !== 'addNode' || args[0].type !== action.key) return;
-			after(() => {
-				workflowState.setLastNodeParameters(action);
-				if (telemetry) trackActionSelected(action, telemetry, rootView);
-				// Unsubscribe from the store watcher
-				storeWatcher();
-			});
+		// getAddedNodesAndConnections adds nothing for these types. A watcher would wait for
+		// the next node of the type, and give that node the parameters of this action.
+		const { key } = action;
+		if (key && (isNodeItemRestricted(key) || isNodeTypeIncompatible(key))) {
+			return () => {};
+		}
+
+		const { off } = workflowDocumentStore.value.onNodesChange((event) => {
+			if (event.action !== CHANGE_ACTION.ADD) return;
+			if (!('node' in event.payload) || event.payload.node.type !== action.key) return;
+			workflowDocumentStore.value.setLastNodeParameters(action);
+			if (telemetry) trackActionSelected(action, telemetry, rootView);
+			off();
 		});
-		return storeWatcher;
+		return off;
 	}
 
 	function trackActionSelected(
@@ -406,7 +469,9 @@ export const useActions = () => {
 		getPlaceholderTriggerActions,
 		parseCategoryActions,
 		getAddedNodesAndConnections,
+		getConnectionTriggerNode,
 		getActionData,
 		setAddedNodeActionParameters,
+		shouldPrependChatTrigger,
 	};
 };

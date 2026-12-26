@@ -1,18 +1,17 @@
 <script lang="ts" setup>
 import { useI18n } from '@n8n/i18n';
-import { useNDVStore } from '@/features/ndv/shared/ndv.store';
-import { useNodeTypesStore } from '@/stores/nodeTypes.store';
-import { useWorkflowsStore } from '@/stores/workflows.store';
-import { isPresent } from '@/utils/typesUtils';
-import type { IConnectedNode, Workflow } from 'n8n-workflow';
+import { injectNDVStore } from '@/features/ndv/shared/ndv.store';
+import { useNodeTypesStore } from '@/app/stores/nodeTypes.store';
+import { injectWorkflowDocumentStore } from '@/app/stores/workflowDocument.store';
+import { isPresent } from '@/app/utils/typesUtils';
+import type { IConnectedNode } from 'n8n-workflow';
 import { computed } from 'vue';
-import NodeIcon from '@/components/NodeIcon.vue';
+import NodeIcon from '@/app/components/NodeIcon.vue';
 import { truncate } from '@n8n/utils/string/truncate';
 
-import { N8nOption, N8nSelect } from '@n8n/design-system';
+import { N8nOption, N8nSelect } from '@n8n/design-system/legacy';
 type Props = {
 	nodes: IConnectedNode[];
-	workflow: Workflow;
 	modelValue: string | null;
 };
 
@@ -23,11 +22,13 @@ const emit = defineEmits<{
 }>();
 
 const i18n = useI18n();
-const workflowsStore = useWorkflowsStore();
+const workflowDocumentStore = injectWorkflowDocumentStore();
 const nodeTypesStore = useNodeTypesStore();
-const ndvStore = useNDVStore();
+const ndvStore = injectNDVStore();
 
-const selectedInputNode = computed(() => workflowsStore.getNodeByName(props.modelValue ?? ''));
+const selectedInputNode = computed(
+	() => workflowDocumentStore?.value?.getNodeByName(props.modelValue ?? '') ?? null,
+);
 
 const selectedInputNodeType = computed(() => {
 	const node = selectedInputNode.value;
@@ -40,7 +41,7 @@ const inputNodes = computed(
 	() =>
 		props.nodes
 			?.map((node) => {
-				const fullNode = workflowsStore.getNodeByName(node.name);
+				const fullNode = workflowDocumentStore?.value?.getNodeByName(node.name) ?? null;
 				if (!fullNode) return null;
 
 				return {
@@ -52,7 +53,7 @@ const inputNodes = computed(
 			.filter(isPresent) ?? [],
 );
 
-const activeNode = computed(() => ndvStore.activeNode);
+const activeNode = computed(() => ndvStore.value.activeNode);
 
 const activeNodeType = computed(() => {
 	const node = activeNode.value;
@@ -67,12 +68,12 @@ const isMultiInputNode = computed(() => {
 });
 
 const connectedTo = (nodeName: string) => {
-	const connections = ndvStore.ndvNodeInputNumber[nodeName];
+	const connections = ndvStore.value.ndvNodeInputNumber[nodeName];
 	if (!connections) return '';
 	if (connections.length === 1) {
-		return `Input ${ndvStore.ndvNodeInputNumber[nodeName]}`;
+		return `Input ${ndvStore.value.ndvNodeInputNumber[nodeName]}`;
 	}
-	return `Inputs ${ndvStore.ndvNodeInputNumber[nodeName].join(', ')}`;
+	return `Inputs ${ndvStore.value.ndvNodeInputNumber[nodeName].join(', ')}`;
 };
 
 function getMultipleNodesText(nodeName: string): string {
@@ -85,7 +86,7 @@ function getMultipleNodesText(nodeName: string): string {
 		return '';
 
 	const activeNodeConnections =
-		workflowsStore.connectionsByDestinationNode[activeNode.value.name].main || [];
+		workflowDocumentStore?.value?.connectionsByDestinationNode[activeNode.value.name]?.main ?? [];
 	// Collect indexes of connected nodes
 	const connectedInputIndexes = activeNodeConnections.reduce((acc: number[], node, index) => {
 		if (node?.[0] && node[0].node === nodeName) return [...acc, index];
@@ -167,8 +168,8 @@ function onInputNodeChange(value: string) {
 
 <style lang="scss" module>
 .select {
-	--max-select-width: 224px;
-	max-width: var(--max-select-width);
+	--node-input--select--max-width: 224px;
+	max-width: var(--node-input--select--max-width);
 
 	:global(.el-input--suffix .el-input__inner) {
 		padding-left: calc(var(--spacing--lg) + var(--spacing--4xs));
@@ -191,7 +192,7 @@ function onInputNodeChange(value: string) {
 .title {
 	color: var(--color--text--shade-1);
 	font-weight: var(--font-weight--regular);
-	max-width: var(--max-select-width);
+	max-width: var(--node-input--select--max-width);
 	overflow: hidden;
 	white-space: nowrap;
 	text-overflow: ellipsis;

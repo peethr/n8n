@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import KeyboardShortcutTooltip from '@/components/KeyboardShortcutTooltip.vue';
+import KeyboardShortcutTooltip from '@/app/components/KeyboardShortcutTooltip.vue';
+import { PopOutWindowKey } from '@n8n/composables/injectionKeys';
 import { useI18n } from '@n8n/i18n';
-import { useStyles } from '@/composables/useStyles';
-import { computed } from 'vue';
+import { computed, inject, ref } from 'vue';
 
 import { N8nActionDropdown, N8nIconButton, N8nTooltip } from '@n8n/design-system';
 const {
@@ -19,9 +19,13 @@ const {
 
 const emit = defineEmits<{ popOut: []; toggleOpen: []; toggleSyncSelection: [] }>();
 
-const appStyles = useStyles();
 const locales = useI18n();
-const tooltipZIndex = computed(() => appStyles.APP_Z_INDEXES.ASK_ASSISTANT_FLOATING_BUTTON + 100);
+
+// In the pop-out window modal mode must be off: reka-ui's pointer-events lock
+// restores against the wrong document on close, jamming the panel after one open.
+const popOutWindow = inject(PopOutWindowKey, ref<Window | undefined>());
+const isInPopOut = computed(() => !!popOutWindow.value);
+
 const popOutButtonText = computed(() => locales.baseText('runData.panel.actions.popOut'));
 const toggleButtonText = computed(() =>
 	locales.baseText(isOpen ? 'runData.panel.actions.collapse' : 'runData.panel.actions.open'),
@@ -50,16 +54,11 @@ function handleSelectMenuItem(selected: string) {
 
 <template>
 	<div :class="$style.container">
-		<N8nTooltip
-			v-if="!isOpen && showPopOutButton"
-			:z-index="tooltipZIndex"
-			:content="popOutButtonText"
-		>
+		<N8nTooltip v-if="!isOpen && showPopOutButton" :content="popOutButtonText">
 			<N8nIconButton
+				variant="ghost"
 				icon="pop-out"
-				type="tertiary"
-				text
-				size="small"
+				size="xsmall"
 				icon-size="medium"
 				:aria-label="popOutButtonText"
 				@click.stop="emit('popOut')"
@@ -67,24 +66,26 @@ function handleSelectMenuItem(selected: string) {
 		</N8nTooltip>
 		<N8nActionDropdown
 			v-if="isOpen"
+			data-test-id="logs-panel-actions"
 			icon-size="small"
 			activator-icon="ellipsis"
-			activator-size="small"
+			activator-size="xsmall"
+			activator-icon-size="medium"
 			:items="menuItems"
 			:teleported="false /* for pop-out window */"
+			:modal="!isInPopOut"
 			@select="handleSelectMenuItem"
 			@click.stop
 		/>
 		<KeyboardShortcutTooltip
 			v-if="showToggleButton"
+			:key="`tooltip-${isOpen}`"
 			:label="locales.baseText('generic.shortcutHint')"
 			:shortcut="{ keys: ['l'] }"
-			:z-index="tooltipZIndex"
 		>
 			<N8nIconButton
-				type="tertiary"
-				text
-				size="small"
+				variant="ghost"
+				size="xsmall"
 				icon-size="medium"
 				:icon="isOpen ? 'chevron-down' : 'chevron-up'"
 				:aria-label="toggleButtonText"
@@ -97,9 +98,10 @@ function handleSelectMenuItem(selected: string) {
 <style lang="scss" module>
 .container {
 	display: flex;
+	gap: var(--spacing--4xs);
 }
 
 .container button:hover {
-	background-color: var(--color--background);
+	background-color: var(--background--hover);
 }
 </style>

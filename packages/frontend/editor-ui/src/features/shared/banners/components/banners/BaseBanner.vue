@@ -1,16 +1,17 @@
 <script lang="ts" setup>
-import { useBannersStore } from '@/stores/banners.store';
+import { useBannersStore } from '@/features/shared/banners/banners.store';
 import { computed, useSlots } from 'vue';
 import type { BannerName } from '@n8n/api-types';
 import { useI18n } from '@n8n/i18n';
 import type { CalloutTheme } from '@n8n/design-system';
-import { type IconName } from '@n8n/design-system/components/N8nIcon/icons';
+import { type IconName } from '@n8n/design-system';
 
 import { N8nCallout, N8nIcon } from '@n8n/design-system';
 interface Props {
 	name: BannerName;
 	theme?: CalloutTheme;
 	customIcon?: IconName;
+	iconTooltip?: string;
 	dismissible?: boolean;
 	dismissPermanently?: boolean;
 }
@@ -24,6 +25,7 @@ const props = withDefaults(defineProps<Props>(), {
 	theme: 'info',
 	dismissible: true,
 	customIcon: undefined,
+	iconTooltip: undefined,
 	dismissPermanently: false,
 });
 
@@ -48,6 +50,7 @@ async function onCloseClick() {
 		:class="$style.callout"
 		:theme="props.theme"
 		:icon="props.customIcon"
+		:icon-tooltip="props.iconTooltip"
 		icon-size="medium"
 		:round-corners="false"
 		:data-test-id="`banners-${props.name}`"
@@ -75,7 +78,7 @@ async function onCloseClick() {
 
 <style lang="scss" module>
 .callout {
-	height: var(--banner-height);
+	height: var(--banner--height);
 }
 
 .mainContent {

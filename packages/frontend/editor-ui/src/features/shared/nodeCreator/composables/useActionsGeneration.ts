@@ -5,23 +5,31 @@ import {
 	AI_SUBCATEGORY,
 	CUSTOM_API_CALL_KEY,
 	HTTP_REQUEST_NODE_TYPE,
-} from '@/constants';
+	SIMPLE_MEMORY_NODE_TYPE,
+} from '@/app/constants';
 import memoize from 'lodash/memoize';
 import startCase from 'lodash/startCase';
-import type {
-	ICredentialType,
-	INodeProperties,
-	INodePropertyCollection,
-	INodePropertyOptions,
-	INodeTypeDescription,
+import {
+	EVALUATION_NODE_TYPE,
+	EVALUATION_TRIGGER_NODE_TYPE,
+	getNodeOperations,
+	type ICredentialType,
+	type INodeProperties,
+	type INodePropertyCollection,
+	type INodePropertyOptions,
+	type INodeTypeDescription,
 } from 'n8n-workflow';
 
 import { i18n } from '@n8n/i18n';
 
-import { getCredentialOnlyNodeType } from '@/utils/credentialOnlyNodes';
-import { formatTriggerActionName } from '../nodeCreator.utils';
+import { getCredentialOnlyNodeType } from '@/app/utils/credentialOnlyNodes';
+import { getEnglishDisplayName } from '@/app/utils/nodeTypesUtils';
+import { useSettingsStore } from '@n8n/stores/settings.store';
+import {
+	formatTriggerActionName,
+	isNodeItemRestricted,
+} from '@/features/shared/nodeCreator/nodeCreator.utils';
 import { useEvaluationStore } from '@/features/ai/evaluation.ee/evaluation.store';
-import { useSettingsStore } from '@/stores/settings.store';
 
 const PLACEHOLDER_RECOMMENDED_ACTION_KEY = 'placeholder_recommended';
 
@@ -97,7 +105,10 @@ function getNodeTypeBase(nodeTypeDescription: INodeTypeDescription, label?: stri
 }
 
 function operationsCategory(nodeTypeDescription: INodeTypeDescription): ActionTypeDescription[] {
-	if (nodeTypeDescription.properties.find((property) => property.name === 'resource')) return [];
+	// A node can keep a legacy `resource` for old versions and a flat `operation` now, so the
+	// operations only come from `resourceCategories` when the default version has a resource.
+	const { usesResources, groups } = getNodeOperations(nodeTypeDescription);
+	if (usesResources) return [];
 
 	if (nodeTypeDescription.name === 'n8n-nodes-base.code') {
 		const languageProperty = nodeTypeDescription.properties.find(
@@ -110,18 +121,11 @@ function operationsCategory(nodeTypeDescription: INodeTypeDescription): ActionTy
 				languageProperty,
 				nodeTypeDescription,
 			);
-			if (customParsedItems) {
-				// temporary until native Python runner is GA
-				return useSettingsStore().isNativePythonRunnerEnabled
-					? customParsedItems.filter((item) => item.actionKey !== 'language_python')
-					: customParsedItems.filter((item) => item.actionKey !== 'language_pythonNative');
-			}
+			if (customParsedItems) return customParsedItems;
 		}
 	}
 
-	const matchedProperty = nodeTypeDescription.properties.find(
-		(property) => property.name?.toLowerCase() === 'operation',
-	);
+	const matchedProperty = groups[0]?.operation;
 
 	if (!matchedProperty?.options) return [];
 
@@ -180,9 +184,12 @@ function modeCategory(nodeTypeDescription: INodeTypeDescription): ActionTypeDesc
 
 function triggersCategory(nodeTypeDescription: INodeTypeDescription): ActionTypeDescription[] {
 	const matchingKeys = ['event', 'events', 'trigger on'];
-	const isTrigger = nodeTypeDescription.displayName?.toLowerCase().includes('trigger');
+	const isTrigger = nodeTypeDescription.group.includes('trigger');
+	// The events parameter is found by its label. A translation replaces `displayName`, so a match
+	// on `displayName` finds no parameter, and the trigger shows no events in the nodes panel.
+	// `getEnglishDisplayName` returns the English label that the backend keeps for such a parameter.
 	const matchedProperty = nodeTypeDescription.properties.find((property) =>
-		matchingKeys.includes(property.displayName?.toLowerCase()),
+		matchingKeys.includes(getEnglishDisplayName(property)?.toLowerCase()),
 	);
 
 	if (!isTrigger) return [];
@@ -233,89 +240,52 @@ function triggersCategory(nodeTypeDescription: INodeTypeDescription): ActionType
 }
 
 function resourceCategories(nodeTypeDescription: INodeTypeDescription): ActionTypeDescription[] {
-	const transformedNodes: ActionTypeDescription[] = [];
-	const matchedProperties = nodeTypeDescription.properties.filter(
-		(property) => property.name === 'resource',
-	);
+	const { usesResources, groups } = getNodeOperations(nodeTypeDescription);
+	if (!usesResources) return [];
 
-	matchedProperties.forEach((property) => {
-		((property.options as INodePropertyOptions[]) || [])
-			.filter((option) => option.value !== CUSTOM_API_CALL_KEY)
-			.forEach((resourceOption, _i, options) => {
-				const isSingleResource = options.length === 1;
+	return groups.flatMap(({ resource: resourceOption, isSingleResource, operation }) => {
+		if (!resourceOption) return [];
 
-				// Match operations for the resource by checking if displayOptions matches or contains the resource name
-				const operations = nodeTypeDescription.properties.find((operation) => {
-					const isOperation = operation.name === 'operation';
-					const isMatchingResource =
-						operation.displayOptions?.show?.resource?.includes(resourceOption.value) ??
-						isSingleResource;
+		return ((operation.options as INodePropertyOptions[]) || []).map((operationOption) => {
+			const displayName =
+				operationOption.action ?? `${resourceOption.name} ${startCase(operationOption.name)}`;
 
-					// If the operation doesn't have a version defined, it should be
-					// available for all versions. Otherwise, make sure the node type
-					// version matches the operation version
-					const operationVersions = operation.displayOptions?.show?.['@version'];
-					const nodeTypeVersions = Array.isArray(nodeTypeDescription.version)
-						? nodeTypeDescription.version
-						: [nodeTypeDescription.version];
+			// We need to manually populate displayOptions as they are not present in the node description
+			// if the resource has only one option
+			const displayOptions = isSingleResource
+				? { show: { resource: [resourceOption.value] } }
+				: operation.displayOptions;
 
-					const isMatchingVersion = operationVersions
-						? operationVersions.some(
-								(version) => typeof version === 'number' && nodeTypeVersions.includes(version),
-							)
-						: true;
-
-					return isOperation && isMatchingResource && isMatchingVersion;
-				});
-
-				if (!operations?.options) return;
-
-				const items = ((operations.options as INodePropertyOptions[]) || []).map(
-					(operationOption) => {
-						const displayName =
-							operationOption.action ?? `${resourceOption.name} ${startCase(operationOption.name)}`;
-
-						// We need to manually populate displayOptions as they are not present in the node description
-						// if the resource has only one option
-						const displayOptions = isSingleResource
-							? { show: { resource: [options[0]?.value] } }
-							: operations?.displayOptions;
-
-						return {
-							...getNodeTypeBase(
-								nodeTypeDescription,
-								`${resourceOption.name} ${cachedBaseText('nodeCreator.actionsCategory.actions')}`,
-							),
-							actionKey: operationOption.value as string,
-							description: operationOption?.description ?? '',
-							displayOptions,
-							values: {
-								operation:
-									operations?.type === 'multiOptions'
-										? [operationOption.value]
-										: operationOption.value,
-							},
-							displayName,
-							group: ['trigger'],
-						} as ActionTypeDescription;
-					},
-				);
-
-				transformedNodes.push(...items);
-			});
+			return {
+				...getNodeTypeBase(
+					nodeTypeDescription,
+					`${resourceOption.name} ${cachedBaseText('nodeCreator.actionsCategory.actions')}`,
+				),
+				actionKey: operationOption.value as string,
+				description: operationOption?.description ?? '',
+				displayOptions,
+				values: {
+					operation:
+						operation.type === 'multiOptions' ? [operationOption.value] : operationOption.value,
+				},
+				displayName,
+				group: ['trigger'],
+			} as ActionTypeDescription;
+		});
 	});
-
-	return transformedNodes;
 }
 
 export function useActionsGenerator() {
 	function generateNodeActions(node: INodeTypeDescription | undefined) {
-		if (!node) return [];
+		if (!node) {
+			return [];
+		}
 		if (
 			node.codex?.subcategories?.AI?.includes(AI_CATEGORY_TOOLS) &&
 			!node.codex?.subcategories?.AI?.includes(AI_CATEGORY_ROOT_NODES)
-		)
+		) {
 			return [];
+		}
 		return [
 			...triggersCategory(node),
 			...operationsCategory(node),
@@ -373,15 +343,25 @@ export function useActionsGenerator() {
 		httpOnlyCredentials: ICredentialType[],
 	) {
 		const evaluationStore = useEvaluationStore();
+		const settingsStore = useSettingsStore();
 
 		const visibleNodeTypes = nodeTypes.filter((node) => {
-			if (evaluationStore.isEvaluationEnabled) {
-				return true;
+			// Filter out evaluation nodes if evaluation is not enabled
+			if (!evaluationStore.isEvaluationEnabled) {
+				if ([EVALUATION_NODE_TYPE, EVALUATION_TRIGGER_NODE_TYPE].includes(node.name)) {
+					return false;
+				}
 			}
-			return (
-				node.name !== 'n8n-nodes-base.evaluation' &&
-				node.name !== 'n8n-nodes-base.evaluationTrigger'
-			);
+
+			// Filter out Simple Memory node in queue mode or multi-main setup
+			// because it stores memory in-process which doesn't work with multiple workers
+			if (settingsStore.isQueueModeEnabled || settingsStore.isMultiMain) {
+				if (node.name === SIMPLE_MEMORY_NODE_TYPE) {
+					return false;
+				}
+			}
+
+			return true;
 		});
 
 		const actions: ActionsRecord<typeof mergedNodes> = {};
@@ -416,8 +396,13 @@ export function useActionsGenerator() {
 				const triggerActions = generateNodeActions(trigger);
 				const appActions = actions?.[normalizedName] || [];
 				const app = mergedNodes.find((node) => node.name === normalizedName);
-
-				if (app && appActions?.length > 0) {
+				// Restriction checks read the item key, so a merged item would give the trigger the
+				// app's verdict. Keep them apart when a policy allows one and restricts the other.
+				if (
+					app &&
+					appActions?.length > 0 &&
+					isNodeItemRestricted(app.name) === isNodeItemRestricted(trigger.name)
+				) {
 					// merge triggers into regular nodes that match
 					const mergedActions = filterActions([...appActions, ...triggerActions]);
 					actions[normalizedName] = mergedActions;

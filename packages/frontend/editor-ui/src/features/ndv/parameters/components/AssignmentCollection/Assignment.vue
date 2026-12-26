@@ -1,19 +1,25 @@
 <script setup lang="ts">
+import { useResolvedExpression } from '@/app/composables/useResolvedExpression';
+import { injectNDVStore } from '@/features/ndv/shared/ndv.store';
+import { useBinaryDataAccessTooltip } from '@/features/ndv/shared/composables/useBinaryDataAccessTooltip';
+import useEnvironmentsStore from '@/features/settings/environments.ee/environments.store';
 import type { IUpdateInformation } from '@/Interface';
+import { useI18n } from '@n8n/i18n';
+import type { AssignmentValue, INodeProperties } from 'n8n-workflow';
+import { computed, ref, watch } from 'vue';
 import InputTriple from '../InputTriple/InputTriple.vue';
 import ParameterInputFull from '../ParameterInputFull.vue';
 import ParameterInputHint from '../ParameterInputHint.vue';
 import ParameterIssues from '../ParameterIssues.vue';
-import { useResolvedExpression } from '@/composables/useResolvedExpression';
-import useEnvironmentsStore from '@/features/settings/environments.ee/environments.store';
-import { useNDVStore } from '@/features/ndv/shared/ndv.store';
-import type { AssignmentValue, INodeProperties } from 'n8n-workflow';
-import { computed, ref } from 'vue';
 import TypeSelect from './TypeSelect.vue';
-import { useI18n } from '@n8n/i18n';
-import { BINARY_DATA_ACCESS_TOOLTIP } from '@/constants';
 
+import { removeExpressionPrefix } from '@/app/utils/expressions';
+import { propertyNameFromExpression } from '@/app/utils/mappingUtils';
 import { N8nIconButton, N8nTooltip } from '@n8n/design-system';
+import { typeFromExpression } from '../../utils/assignmentCollection.utils';
+import { injectWorkflowDocumentStore } from '@/app/stores/workflowDocument.store';
+import type { ParameterOptionsOverrides } from '@/features/ndv/shared/ndv.utils';
+
 interface Props {
 	path: string;
 	modelValue: AssignmentValue;
@@ -22,12 +28,20 @@ interface Props {
 	disableType?: boolean;
 	isReadOnly?: boolean;
 	index?: number;
+	valueOnly?: boolean;
+	optionsOverrides?: ParameterOptionsOverrides;
 }
 
 const props = defineProps<Props>();
 
 const assignment = ref<AssignmentValue>(props.modelValue);
-const valueInputHovered = ref(false);
+
+watch(
+	() => props.modelValue,
+	(newValue) => {
+		assignment.value = newValue;
+	},
+);
 
 const emit = defineEmits<{
 	'update:model-value': [value: AssignmentValue];
@@ -35,8 +49,10 @@ const emit = defineEmits<{
 }>();
 
 const i18n = useI18n();
-const ndvStore = useNDVStore();
+const ndvStore = injectNDVStore();
 const environmentsStore = useEnvironmentsStore();
+const { binaryDataAccessTooltip } = useBinaryDataAccessTooltip();
+const workflowDocumentStore = injectWorkflowDocumentStore();
 
 const assignmentTypeToNodeProperty = (
 	type: string,
@@ -78,7 +94,7 @@ const valueParameter = computed<INodeProperties>(() => {
 			: 'value';
 	return {
 		name: 'value',
-		displayName: 'Value',
+		displayName: props.valueOnly && assignment.value.name ? assignment.value.name : 'Value',
 		default: '',
 		placeholder,
 		...assignmentTypeToNodeProperty(assignment.value.type ?? 'string'),
@@ -91,14 +107,14 @@ const resolvedAdditionalExpressionData = computed(() => {
 	return { $vars: environmentsStore.variablesAsObject };
 });
 
-const { resolvedExpressionString, isExpression } = useResolvedExpression({
+const { resolvedExpressionString, isExpression, isRedacted } = useResolvedExpression({
 	expression: value,
 	additionalData: resolvedAdditionalExpressionData,
 });
 
 const hint = computed(() => resolvedExpressionString.value);
 
-const highlightHint = computed(() => Boolean(hint.value && ndvStore.getHoveringItem));
+const highlightHint = computed(() => Boolean(hint.value && ndvStore.value.getHoveringItem));
 
 const onAssignmentNameChange = (update: IUpdateInformation): void => {
 	assignment.value.name = update.value as string;
@@ -124,8 +140,20 @@ const onBlur = (): void => {
 	emit('update:model-value', assignment.value);
 };
 
-const onValueInputHoverChange = (hovered: boolean): void => {
-	valueInputHovered.value = hovered;
+const onValueDrop = async (droppedExpression: string) => {
+	if (props.disableType) {
+		return;
+	}
+
+	const droppedValue = removeExpressionPrefix(droppedExpression);
+	assignment.value.type = await typeFromExpression(
+		droppedValue,
+		workflowDocumentStore.value.documentId,
+	);
+
+	if (!assignment.value.name) {
+		assignment.value.name = propertyNameFromExpression(droppedValue);
+	}
 };
 </script>
 
@@ -139,17 +167,15 @@ const onValueInputHoverChange = (hovered: boolean): void => {
 		data-test-id="assignment"
 	>
 		<N8nIconButton
-			v-if="!isReadOnly"
-			type="tertiary"
-			text
+			variant="ghost"
+			v-if="!isReadOnly && !valueOnly"
 			size="small"
 			icon="grip-vertical"
 			:class="[$style.iconButton, $style.defaultTopPadding, 'drag-handle']"
 		/>
 		<N8nIconButton
-			v-if="!isReadOnly"
-			type="tertiary"
-			text
+			variant="ghost"
+			v-if="!isReadOnly && !valueOnly"
 			size="small"
 			icon="trash-2"
 			data-test-id="assignment-remove"
@@ -158,13 +184,39 @@ const onValueInputHoverChange = (hovered: boolean): void => {
 		/>
 
 		<div :class="$style.inputs">
-			<InputTriple middle-width="100px">
+			<div v-if="valueOnly" :class="$style.value">
+				<ParameterInputFull
+					display-options
+					hide-issues
+					hide-hint
+					is-assignment
+					:is-read-only="isReadOnly"
+					:options-overrides="optionsOverrides"
+					:parameter="valueParameter"
+					:value="assignment.value"
+					:path="`${path}.value`"
+					data-test-id="assignment-value"
+					@update="onAssignmentValueChange"
+					@blur="onBlur"
+					@drop="onValueDrop"
+				/>
+				<ParameterInputHint
+					v-if="resolvedExpressionString"
+					data-test-id="parameter-expression-preview-value"
+					:class="[$style.hint]"
+					:highlight="highlightHint"
+					:hint="hint"
+					:redacted="isRedacted"
+					single-line
+				/>
+			</div>
+			<InputTriple v-else middle-width="100px">
 				<template #left>
 					<ParameterInputFull
-						:key="nameParameter.type"
 						display-options
 						hide-label
 						hide-hint
+						options-position="top"
 						:is-read-only="isReadOnly"
 						:parameter="nameParameter"
 						:value="assignment.name"
@@ -174,49 +226,46 @@ const onValueInputHoverChange = (hovered: boolean): void => {
 						@blur="onBlur"
 					/>
 				</template>
-				<template v-if="!hideType" #middle>
-					<N8nTooltip placement="left" :disabled="assignment.type !== 'binary'">
-						<template #content>
-							{{ BINARY_DATA_ACCESS_TOOLTIP }}
-						</template>
-						<TypeSelect
-							:class="$style.select"
-							:model-value="assignment.type ?? 'string'"
-							:is-read-only="disableType || isReadOnly"
-							@update:model-value="onAssignmentTypeChange"
-						>
-						</TypeSelect>
-					</N8nTooltip>
+				<template v-if="!hideType" #middle="{ isStacked }">
+					<div :class="$style.typeSelectWrapper">
+						<N8nTooltip placement="left" :disabled="assignment.type !== 'binary'">
+							<template #content>
+								{{ binaryDataAccessTooltip }}
+							</template>
+							<TypeSelect
+								:model-value="assignment.type ?? 'string'"
+								:is-read-only="disableType || isReadOnly"
+								:is-stacked="isStacked"
+								@update:model-value="onAssignmentTypeChange"
+							/>
+						</N8nTooltip>
+					</div>
 				</template>
-				<template #right="{ breakpoint }">
+				<template #right="{ isStacked }">
 					<div :class="$style.value">
 						<ParameterInputFull
-							:key="valueParameter.type"
 							display-options
 							hide-label
 							hide-issues
 							hide-hint
 							is-assignment
 							:is-read-only="isReadOnly"
-							:options-position="breakpoint === 'default' ? 'top' : 'bottom'"
+							:options-position="isStacked ? 'bottom' : 'top'"
 							:parameter="valueParameter"
 							:value="assignment.value"
 							:path="`${path}.value`"
 							data-test-id="assignment-value"
 							@update="onAssignmentValueChange"
 							@blur="onBlur"
-							@hover="onValueInputHoverChange"
+							@drop="onValueDrop"
 						/>
 						<ParameterInputHint
 							v-if="resolvedExpressionString"
 							data-test-id="parameter-expression-preview-value"
-							:class="{
-								[$style.hint]: true,
-								[$style.optionsPadding]:
-									breakpoint !== 'default' && !isReadOnly && valueInputHovered,
-							}"
+							:class="[$style.hint]"
 							:highlight="highlightHint"
 							:hint="hint"
+							:redacted="isRedacted"
 							single-line
 						/>
 					</div>
@@ -273,10 +322,6 @@ const onValueInputHoverChange = (hovered: boolean): void => {
 		right: 0;
 		font-family: monospace;
 	}
-
-	.optionsPadding {
-		width: calc(100% - 140px);
-	}
 }
 
 .iconButton {
@@ -284,14 +329,14 @@ const onValueInputHoverChange = (hovered: boolean): void => {
 	left: 0;
 	opacity: 0;
 	transition: opacity 100ms ease-in;
-	color: var(--icon-base-color);
+	color: var(--icon--color);
 }
 .extraTopPadding {
-	top: calc(20px + var(--spacing--lg));
+	top: calc(20px + var(--spacing--sm));
 }
 
 .defaultTopPadding {
-	top: var(--spacing--lg);
+	top: var(--spacing--sm);
 }
 
 .status {
@@ -301,5 +346,13 @@ const onValueInputHoverChange = (hovered: boolean): void => {
 
 .statusIcon {
 	padding-left: var(--spacing--4xs);
+}
+
+.typeSelectWrapper {
+	height: 100%;
+
+	> :deep(span) {
+		height: 100%;
+	}
 }
 </style>

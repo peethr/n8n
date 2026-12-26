@@ -1,22 +1,36 @@
 <script lang="ts" setup>
 import ProjectCardBadge from '@/features/collaboration/projects/components/ProjectCardBadge.vue';
-import { useLoadingService } from '@/composables/useLoadingService';
-import { useTelemetry } from '@/composables/useTelemetry';
-import { useToast } from '@/composables/useToast';
-import { VIEWS } from '@/constants';
-import { SOURCE_CONTROL_PUSH_MODAL_KEY } from '../sourceControl.constants';
+import { useLoadingService } from '@/app/composables/useLoadingService';
+import { useTelemetry } from '@n8n/composables/useTelemetry';
+import { useToast } from '@n8n/composables/useToast';
+import { VIEWS } from '@n8n/frontend-constants/views';
+import {
+	SOURCE_CONTROL_DIALOG_Z_INDEX,
+	SOURCE_CONTROL_PUSH_MODAL_KEY,
+} from '../sourceControl.constants';
 import type { WorkflowResource } from '@/Interface';
 import { useProjectsStore } from '@/features/collaboration/projects/projects.store';
-import { useSettingsStore } from '@/stores/settings.store';
+import { useSettingsStore } from '@n8n/stores/settings.store';
 import { useSourceControlStore } from '../sourceControl.store';
-import { useUsersStore } from '@/features/settings/users/users.store';
+import { useUsersStore } from '@n8n/stores/users.store';
 import type {
 	ProjectListItem,
 	ProjectSharingData,
 } from '@/features/collaboration/projects/projects.types';
 import { ResourceType } from '@/features/collaboration/projects/projects.utils';
-import { getPushPriorityByStatus, getStatusText, getStatusTheme } from '../sourceControl.utils';
-import type { SourceControlledFile } from '@n8n/api-types';
+import { useRevealWorkflowInScroller } from '../composables/useRevealWorkflowInScroller';
+import { useSourceControlFileList } from '../composables/useSourceControlFileList';
+import { useWorkflowTreeRows } from '../composables/useWorkflowTreeRows';
+import {
+	buildFolderFilterOptions,
+	formatSourceControlUpdatedAt,
+	getPushPriorityByStatus,
+	getStatusText,
+	getStatusTheme,
+	isRemoteAheadError,
+} from '../sourceControl.utils';
+import type { SourceControlTreeRow } from '../sourceControl.types';
+import type { SourceControlledFile, SourceControlledFileStatus } from '@n8n/api-types';
 import {
 	ROLE,
 	SOURCE_CONTROL_FILE_LOCATION,
@@ -26,20 +40,24 @@ import {
 import { useI18n } from '@n8n/i18n';
 import type { EventBus } from '@n8n/utils/event-bus';
 import { refDebounced, useStorage } from '@vueuse/core';
-import dateformat from 'dateformat';
-import orderBy from 'lodash/orderBy';
 import { computed, onBeforeMount, onMounted, reactive, ref, toRaw, watch, watchEffect } from 'vue';
+import { useUIStore } from '@/app/stores/ui.store';
 import { useRoute, useRouter } from 'vue-router';
 import { DynamicScroller, DynamicScrollerItem } from 'vue-virtual-scroller';
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css';
-import Modal from '@/components/Modal.vue';
 import ProjectSharing from '@/features/collaboration/projects/components/ProjectSharing.vue';
+import { useAvailableProjectSearch } from '@/features/collaboration/projects/projects.utils';
+import { getResourcePermissions } from '@n8n/permissions';
 import {
 	N8nBadge,
 	N8nButton,
 	N8nCallout,
 	N8nCheckbox,
-	N8nHeading,
+	N8nDialog,
+	N8nDialogBody,
+	N8nDialogFooter,
+	N8nDialogHeader,
+	N8nDialogTitle,
 	N8nIcon,
 	N8nIconButton,
 	N8nInfoTip,
@@ -47,12 +65,13 @@ import {
 	N8nInputLabel,
 	N8nLink,
 	N8nNotice,
-	N8nOption,
 	N8nPopover,
-	N8nSelect,
 	N8nText,
 	N8nTooltip,
 } from '@n8n/design-system';
+import { N8nOption, N8nSelect } from '@n8n/design-system/legacy';
+
+defineOptions({ inheritAttrs: false });
 const props = defineProps<{
 	data: { eventBus: EventBus; status?: SourceControlledFile[] };
 }>();
@@ -64,6 +83,7 @@ const sourceControlStore = useSourceControlStore();
 const projectsStore = useProjectsStore();
 const route = useRoute();
 const router = useRouter();
+const uiStore = useUIStore();
 const telemetry = useTelemetry();
 const usersStore = useUsersStore();
 const settingsStore = useSettingsStore();
@@ -87,8 +107,8 @@ async function loadSourceControlStatus() {
 
 		if (!freshStatus.length) {
 			toast.showMessage({
-				title: 'No changes to commit',
-				message: 'Everything is up to date',
+				title: i18n.baseText('settings.sourceControl.modals.push.noChanges.title'),
+				message: i18n.baseText('settings.sourceControl.modals.push.everythingIsUpToDate'),
 				type: 'info',
 			});
 			// Close modal since there's nothing to show
@@ -98,10 +118,13 @@ async function loadSourceControlStatus() {
 
 		status.value = freshStatus;
 
-		// Auto-select all credentials by default (only once on load)
+		// Auto-select all credentials and data tables by default (only once on load)
 		freshStatus.forEach((file) => {
 			if (file.type === 'credential') {
 				selectedCredentials.add(file.id);
+			}
+			if (file.type === 'datatable') {
+				selectedDataTables.add(file.id);
 			}
 		});
 	} catch (error) {
@@ -120,27 +143,25 @@ const projectAdminCalloutDismissed = useStorage(
 	localStorage,
 );
 
-onBeforeMount(() => {
-	void projectsStore.getAvailableProjects();
-});
+const searchFnForFilters = useAvailableProjectSearch();
+const filterFnForFilters = (project: ProjectListItem) =>
+	Boolean(getResourcePermissions(project.scopes)?.sourceControl?.push);
 
-const projectsForFilters = computed(() => {
-	return projectsStore.availableProjects.filter(
-		// global admins role is empty...
-		(project) => !project.role || project.role === 'project:admin',
-	);
+onBeforeMount(async () => {
+	// Load projects for file→project mapping display and for member search
+	await projectsStore.getAvailableProjects();
 });
 
 const concatenateWithAnd = (messages: string[]) =>
 	new Intl.ListFormat(i18n.locale, { style: 'long', type: 'conjunction' }).format(messages);
 
-type SourceControlledFileStatus = SourceControlledFile['status'];
-
-type SourceControlledFileWithProject = SourceControlledFile & { project?: ProjectListItem };
-
+type SourceControlledFileWithProject = SourceControlledFile & {
+	project?: ProjectListItem;
+};
 type Changes = {
 	tags: SourceControlledFileWithProject[];
 	variables: SourceControlledFileWithProject[];
+	datatable: SourceControlledFileWithProject[];
 	credential: SourceControlledFileWithProject[];
 	workflow: SourceControlledFileWithProject[];
 	currentWorkflow?: SourceControlledFileWithProject;
@@ -166,6 +187,11 @@ const classifyFilesByType = (files: SourceControlledFile[], currentWorkflowId?: 
 
 			if (file.type === SOURCE_CONTROL_FILE_TYPE.variables) {
 				acc.variables.push({ ...file, project });
+				return acc;
+			}
+
+			if (file.type === SOURCE_CONTROL_FILE_TYPE.datatable) {
+				acc.datatable.push({ ...file, project });
 				return acc;
 			}
 
@@ -203,6 +229,7 @@ const classifyFilesByType = (files: SourceControlledFile[], currentWorkflowId?: 
 		{
 			tags: [],
 			variables: [],
+			datatable: [],
 			credential: [],
 			workflow: [],
 			folders: [],
@@ -244,9 +271,17 @@ const userNotices = computed(() => {
 
 	return messages;
 });
+
+const hasModifiedCredentialsSelected = computed(() => {
+	return changes.value.credential.some(
+		(credential) => selectedCredentials.has(credential.id) && credential.status === 'modified',
+	);
+});
+
 const workflowId = computed(
 	() =>
-		([VIEWS.WORKFLOW].includes(route.name as VIEWS) && route.params.name?.toString()) || undefined,
+		([VIEWS.WORKFLOW].includes(route.name as VIEWS) && route.params.workflowId?.toString()) ||
+		undefined,
 );
 
 const changes = computed(() => classifyFilesByType(status.value, workflowId.value));
@@ -256,40 +291,29 @@ const selectedWorkflows = reactive<Set<string>>(new Set());
 const maybeSelectCurrentWorkflow = (workflow?: SourceControlledFileWithProject) =>
 	workflow && selectedWorkflows.add(workflow.id);
 
-const currentProject = computed(() => {
-	if (!route.params.projectId) {
-		return null;
-	}
-
-	const project = projectsStore.availableProjects.find(
-		(project) => project.id === route.params.projectId?.toString(),
-	);
-
-	if (!project) {
-		return null;
-	}
-
-	if (!project.role || project.role === 'project:admin') {
-		return project;
-	}
-
-	return null;
-});
-
-const filters = ref<{ status?: SourceControlledFileStatus; project: ProjectSharingData | null }>({
-	project: currentProject.value,
+const filters = ref<{
+	status?: SourceControlledFileStatus;
+	project: ProjectSharingData | null;
+	folder?: string;
+}>({
+	project: null,
+	folder: '',
 });
 const filtersApplied = computed(
 	() => Boolean(search.value) || Boolean(Object.values(filters.value).filter(Boolean).length),
 );
 const resetFilters = () => {
-	filters.value = { project: null };
+	filters.value = { project: null, folder: '' };
 	search.value = '';
 };
 
+function clearProjectFilter() {
+	filters.value.project = null;
+}
+
 const statusFilterOptions: Array<{ label: string; value: SourceControlledFileStatus }> = [
 	{
-		label: 'New',
+		label: i18n.baseText('generic.new'),
 		value: SOURCE_CONTROL_FILE_STATUS.created,
 	},
 	{
@@ -309,74 +333,153 @@ const filterCount = computed(() =>
 	Object.values(filters.value).reduce((acc, item) => (item ? acc + 1 : acc), 0),
 );
 
-const filteredWorkflows = computed(() => {
-	const searchQuery = debouncedSearch.value.toLocaleLowerCase();
+const folderFilterOptions = computed(() => buildFolderFilterOptions(changes.value.workflow));
 
-	return changes.value.workflow.filter((workflow) => {
-		if (!workflow.name.toLocaleLowerCase().includes(searchQuery)) {
+const sortedWorkflows = useSourceControlFileList({
+	files: computed(() => changes.value.workflow),
+	sortBy: [
+		({ folderPath }) => folderPath?.join('/') ?? '',
+		({ status }) => getPushPriorityByStatus(status),
+		'updatedAt',
+	],
+	sortOrder: ['asc', 'asc', 'desc'],
+	filter: (workflow) => {
+		const searchQuery = debouncedSearch.value.toLocaleLowerCase().trim();
+		const nameMatches = workflow.name.toLocaleLowerCase().includes(searchQuery);
+		const folderPathMatches = (workflow.folderPath ?? []).some((segment) =>
+			segment.toLocaleLowerCase().includes(searchQuery),
+		);
+
+		if (searchQuery && !nameMatches && !folderPathMatches) {
 			return false;
 		}
 
-		// Project filter logic: if a project filter is set, only show items from that project
-		if (filters.value.project) {
-			// Item must have a project and it must match the filter
-			return workflow.project?.id === filters.value.project.id;
+		if (filters.value.project && workflow.project?.id !== filters.value.project.id) {
+			return false;
 		}
 
-		// Status filter (only applied when no project filter is active)
 		if (filters.value.status && filters.value.status !== workflow.status) {
 			return false;
 		}
 
-		return true;
-	});
+		const folderFilter = filters.value.folder?.trim();
+		if (!folderFilter) {
+			return true;
+		}
+
+		// Match both the current and prior folder so a moved-out workflow stays visible.
+		const matchesFolder = (path: string[] | undefined) => {
+			const workflowPath = (path ?? []).join('/');
+			return workflowPath === folderFilter || workflowPath.startsWith(`${folderFilter}/`);
+		};
+		return matchesFolder(workflow.folderPath) || matchesFolder(workflow.remoteFolderPath);
+	},
 });
 
-const sortedWorkflows = computed(() =>
-	orderBy(
-		filteredWorkflows.value,
-		[
-			// keep the current workflow at the top of the list
-			({ id }) => id === changes.value.currentWorkflow?.id,
-			({ status }) => getPushPriorityByStatus(status),
-			'updatedAt',
-		],
-		['desc', 'asc', 'desc'],
-	),
-);
+const activeTab = ref<
+	| typeof SOURCE_CONTROL_FILE_TYPE.workflow
+	| typeof SOURCE_CONTROL_FILE_TYPE.credential
+	| typeof SOURCE_CONTROL_FILE_TYPE.datatable
+>(SOURCE_CONTROL_FILE_TYPE.workflow);
+
+const workflowScroller = ref<{ scrollToItem: (index: number) => void; $el?: Element } | null>(null);
+
+const {
+	workflowTreeRows,
+	visibleWorkflowRows,
+	isFolderCollapsed,
+	toggleFolderCollapse,
+	expandFolders,
+	getAncestorFolderIdsForWorkflow,
+} = useWorkflowTreeRows(sortedWorkflows);
+
+const { revealAndScrollToCurrentWorkflow } = useRevealWorkflowInScroller({
+	visibleWorkflowRows,
+	workflowScroller,
+	activeTab,
+	workflowTabValue: SOURCE_CONTROL_FILE_TYPE.workflow,
+	currentWorkflowId: computed(() => changes.value.currentWorkflow?.id),
+	isLoading,
+	expandAncestorFolders: (workflowId) => {
+		expandFolders(getAncestorFolderIdsForWorkflow(workflowId));
+	},
+});
+
+const folderChildrenMap = computed(() => {
+	const childrenByFolderId = new Map<string, string[]>();
+	const rows = workflowTreeRows.value;
+
+	for (const [index, row] of rows.entries()) {
+		if (row.type !== 'folder') {
+			continue;
+		}
+
+		const childWorkflowIds: string[] = [];
+		for (let next = index + 1; next < rows.length; next++) {
+			const candidate = rows[next];
+
+			if (candidate.depth <= row.depth) {
+				break;
+			}
+
+			if (candidate.type === 'file') {
+				childWorkflowIds.push(candidate.file.id);
+			}
+		}
+
+		childrenByFolderId.set(row.id, childWorkflowIds);
+	}
+
+	return childrenByFolderId;
+});
 
 const selectedCredentials = reactive<Set<string>>(new Set());
 
-const filteredCredentials = computed(() => {
-	const searchQuery = debouncedSearch.value.toLocaleLowerCase();
+const selectedDataTables = reactive<Set<string>>(new Set());
 
-	return changes.value.credential.filter((credential) => {
-		if (!credential.name.toLocaleLowerCase().includes(searchQuery)) {
+const sortedCredentials = useSourceControlFileList({
+	files: computed(() => changes.value.credential),
+	sortBy: [({ status }) => getPushPriorityByStatus(status), 'updatedAt'],
+	sortOrder: ['asc', 'desc'],
+	filter: (credential) => {
+		const searchQuery = debouncedSearch.value.toLocaleLowerCase().trim();
+		if (searchQuery && !credential.name.toLocaleLowerCase().includes(searchQuery)) {
 			return false;
 		}
 
-		// Project filter logic: if a project filter is set, only show items from that project
-		if (filters.value.project) {
-			// Item must have a project and it must match the filter
-			return credential.project?.id === filters.value.project.id;
+		if (filters.value.project && credential.project?.id !== filters.value.project.id) {
+			return false;
 		}
 
-		// Status filter (only applied when no project filter is active)
 		if (filters.value.status && filters.value.status !== credential.status) {
 			return false;
 		}
 
 		return true;
-	});
+	},
 });
 
-const sortedCredentials = computed(() =>
-	orderBy(
-		filteredCredentials.value,
-		[({ status }) => getPushPriorityByStatus(status), 'updatedAt'],
-		['asc', 'desc'],
-	),
-);
+const sortedDataTables = useSourceControlFileList({
+	files: computed(() => changes.value.datatable),
+	sortBy: [({ status }) => getPushPriorityByStatus(status), 'updatedAt'],
+	sortOrder: ['asc', 'desc'],
+	filter: (dataTable) => {
+		const searchQuery = debouncedSearch.value.toLocaleLowerCase().trim();
+		if (searchQuery && !dataTable.name.toLocaleLowerCase().includes(searchQuery)) {
+			return false;
+		}
+
+		if (filters.value.project && dataTable.project?.id !== filters.value.project.id) {
+			return false;
+		}
+
+		if (filters.value.status && filters.value.status !== dataTable.status) {
+			return false;
+		}
+
+		return true;
+	},
+});
 
 const commitMessage = ref('');
 const isSubmitDisabled = computed(() => {
@@ -386,6 +489,7 @@ const isSubmitDisabled = computed(() => {
 
 	const toBePushed =
 		selectedCredentials.size +
+		selectedDataTables.size +
 		changes.value.tags.length +
 		changes.value.variables.length +
 		changes.value.folders.length +
@@ -411,7 +515,9 @@ const selectAllIndeterminate = computed(() => {
 	return !allVisibleItemsSelected.value;
 });
 
-const selectedCount = computed(() => selectedWorkflows.size + selectedCredentials.size);
+const selectedCount = computed(
+	() => selectedWorkflows.size + selectedCredentials.size + selectedDataTables.size,
+);
 
 function onToggleSelectAll() {
 	if (allVisibleItemsSelected.value) {
@@ -427,22 +533,35 @@ function onToggleSelectAll() {
 }
 
 function close() {
-	// Navigate back in history to maintain proper browser navigation
-	// The useWorkflowDiffRouting composable will handle closing the modal
+	// Clear the store here. router.back() drops the query that opened this
+	// dialog when that history entry exists. A deep link has no entry to pop.
+	uiStore.closeModal(SOURCE_CONTROL_PUSH_MODAL_KEY);
 	router.back();
 }
 
-function renderUpdatedAt(file: SourceControlledFile) {
-	const currentYear = new Date().getFullYear().toString();
+const modalOpen = computed(() => uiStore.modalsById[SOURCE_CONTROL_PUSH_MODAL_KEY]?.open === true);
 
-	return i18n.baseText('settings.sourceControl.lastUpdated', {
-		interpolate: {
-			date: dateformat(
-				file.updatedAt,
-				`d mmm${file.updatedAt?.startsWith(currentYear) ? '' : ', yyyy'}`,
-			),
-			time: dateformat(file.updatedAt, 'HH:MM'),
-		},
+function closeDialog() {
+	close();
+}
+
+function onDialogOpenUpdate(open: boolean) {
+	if (!open) closeDialog();
+}
+
+function renderUpdatedAt(file: SourceControlledFile) {
+	return formatSourceControlUpdatedAt(file.updatedAt);
+}
+
+// Non-empty only when the workflow's folder changed vs. the remote, i.e. it was moved.
+function renderMovedTooltip(file: SourceControlledFile) {
+	const to = (file.folderPath ?? []).join('/');
+	const from = (file.remoteFolderPath ?? []).join('/');
+	if (file.remoteFolderPath === undefined || from === to) {
+		return '';
+	}
+	return i18n.baseText('settings.sourceControl.modals.push.movedWorkflow', {
+		interpolate: { from: from || '/', to: to || '/' },
 	});
 }
 
@@ -477,6 +596,15 @@ const successNotificationMessage = () => {
 		messages.push(i18n.baseText('generic.variable_plural'));
 	}
 
+	if (selectedDataTables.size) {
+		messages.push(
+			i18n.baseText('generic.datatable', {
+				adjustToNumber: selectedDataTables.size,
+				interpolate: { count: selectedDataTables.size },
+			}),
+		);
+	}
+
 	if (changes.value.folders.length) {
 		messages.push(i18n.baseText('generic.folders_plural'));
 	}
@@ -489,15 +617,27 @@ const successNotificationMessage = () => {
 		messages.push(i18n.baseText('generic.projects'));
 	}
 
+	const totalCount =
+		selectedWorkflows.size +
+		selectedCredentials.size +
+		changes.value.variables.length +
+		selectedDataTables.size +
+		changes.value.folders.length +
+		changes.value.tags.length +
+		changes.value.projects.length;
+
 	return [
 		concatenateWithAnd(messages),
-		i18n.baseText('settings.sourceControl.modals.push.success.description'),
+		i18n.baseText('settings.sourceControl.modals.push.success.description', {
+			adjustToNumber: totalCount,
+		}),
 	].join(' ');
 };
 
 async function commitAndPush() {
 	const files = changes.value.tags
 		.concat(changes.value.variables)
+		.concat(changes.value.datatable.filter((file) => selectedDataTables.has(file.id)))
 		.concat(changes.value.credential.filter((file) => selectedCredentials.has(file.id)))
 		.concat(changes.value.folders)
 		.concat(changes.value.projects)
@@ -507,7 +647,7 @@ async function commitAndPush() {
 
 	try {
 		await sourceControlStore.pushWorkfolder({
-			force: true,
+			acceptConflicts: true,
 			commitMessage: commitMessage.value,
 			fileNames: files,
 		});
@@ -518,13 +658,19 @@ async function commitAndPush() {
 			type: 'success',
 		});
 	} catch (error) {
-		toast.showError(error, i18n.baseText('error'));
+		if (isRemoteAheadError(error)) {
+			toast.showMessage({
+				title: i18n.baseText('settings.sourceControl.modals.push.remoteAhead.title'),
+				message: i18n.baseText('settings.sourceControl.modals.push.remoteAhead.message'),
+				type: 'error',
+			});
+		} else {
+			toast.showError(error, i18n.baseText('error'));
+		}
 	} finally {
 		loadingService.stopLoading();
 	}
 }
-
-const modalHeight = computed(() => (changes.value.workflow.length ? 'min(80vh, 850px)' : 'auto'));
 
 watch(
 	() => filters.value.status,
@@ -535,10 +681,6 @@ watch(
 watch(refDebounced(search, 500), (term) => {
 	telemetry.track('User searched workflows in commit modal', { search: term });
 });
-
-const activeTab = ref<
-	typeof SOURCE_CONTROL_FILE_TYPE.workflow | typeof SOURCE_CONTROL_FILE_TYPE.credential
->(SOURCE_CONTROL_FILE_TYPE.workflow);
 
 const allVisibleItemsSelected = computed(() => {
 	if (!activeSelection.value.size) {
@@ -566,6 +708,16 @@ const allVisibleItemsSelected = computed(() => {
 		return !notSelectedVisibleItems.size;
 	}
 
+	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.datatable) {
+		const dataTablesSet = new Set(sortedDataTables.value.map(({ id }) => id));
+		if (!dataTablesSet.size) {
+			return false;
+		}
+		const notSelectedVisibleItems = dataTablesSet.difference(toRaw(activeSelection.value));
+
+		return !notSelectedVisibleItems.size;
+	}
+
 	return false;
 });
 
@@ -577,12 +729,51 @@ function toggleSelected(id: string) {
 	}
 }
 
+function isFolderSelected(folderId: string) {
+	const folderChildren = folderChildrenMap.value.get(folderId) ?? [];
+	if (!folderChildren.length) {
+		return false;
+	}
+
+	return folderChildren.every((childId) => selectedWorkflows.has(childId));
+}
+
+function isFolderSelectionIndeterminate(folderId: string) {
+	const folderChildren = folderChildrenMap.value.get(folderId) ?? [];
+	if (!folderChildren.length) {
+		return false;
+	}
+
+	const selectedChildrenCount = folderChildren.filter((childId) =>
+		selectedWorkflows.has(childId),
+	).length;
+
+	return selectedChildrenCount > 0 && selectedChildrenCount < folderChildren.length;
+}
+
+function toggleFolderSelection(folderId: string) {
+	const folderChildren = folderChildrenMap.value.get(folderId) ?? [];
+	if (!folderChildren.length) {
+		return;
+	}
+
+	if (isFolderSelected(folderId)) {
+		folderChildren.forEach((childId) => selectedWorkflows.delete(childId));
+		return;
+	}
+
+	folderChildren.forEach((childId) => selectedWorkflows.add(childId));
+}
+
 const activeDataSource = computed(() => {
 	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.workflow) {
 		return changes.value.workflow;
 	}
 	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.credential) {
 		return changes.value.credential;
+	}
+	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.datatable) {
+		return changes.value.datatable;
 	}
 	return [];
 });
@@ -594,15 +785,33 @@ const activeDataSourceFiltered = computed(() => {
 	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.credential) {
 		return sortedCredentials.value;
 	}
+	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.datatable) {
+		return sortedDataTables.value;
+	}
 	return [];
+});
+
+const activeRows = computed<Array<SourceControlTreeRow<SourceControlledFileWithProject>>>(() => {
+	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.workflow) {
+		return visibleWorkflowRows.value;
+	}
+
+	return activeDataSourceFiltered.value.map((file) => ({
+		id: `file:${file.id}`,
+		type: 'file' as const,
+		file,
+		depth: 0,
+	}));
 });
 
 const activeEntityLocale = computed(() => {
 	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.workflow) {
 		return 'generic.workflows';
 	}
-
-	return 'generic.credentials';
+	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.credential) {
+		return 'generic.credentials';
+	}
+	return 'generic.datatable';
 });
 
 const activeSelection = computed(() => {
@@ -612,22 +821,31 @@ const activeSelection = computed(() => {
 	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.credential) {
 		return selectedCredentials;
 	}
+	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.datatable) {
+		return selectedDataTables;
+	}
 	return new Set<string>();
 });
 
 const tabs = computed(() => {
 	return [
 		{
-			label: 'Workflows',
+			label: i18n.baseText('settings.sourceControl.modals.tabs.workflows'),
 			value: SOURCE_CONTROL_FILE_TYPE.workflow,
 			selected: selectedWorkflows.size,
 			total: changes.value.workflow.length,
 		},
 		{
-			label: 'Credentials',
+			label: i18n.baseText('settings.sourceControl.modals.tabs.credentials'),
 			value: SOURCE_CONTROL_FILE_TYPE.credential,
 			selected: selectedCredentials.size,
 			total: changes.value.credential.length,
+		},
+		{
+			label: i18n.baseText('settings.sourceControl.modals.tabs.dataTables'),
+			value: SOURCE_CONTROL_FILE_TYPE.datatable,
+			selected: selectedDataTables.size,
+			total: changes.value.datatable.length,
 		},
 	];
 });
@@ -636,7 +854,13 @@ const filtersNoResultText = computed(() => {
 	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.workflow) {
 		return i18n.baseText('workflows.noResults');
 	}
-	return i18n.baseText('credentials.noResults');
+	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.credential) {
+		return i18n.baseText('credentials.noResults');
+	}
+	if (activeTab.value === SOURCE_CONTROL_FILE_TYPE.datatable) {
+		return i18n.baseText('dataTables.noResults');
+	}
+	return i18n.baseText('workflows.noResults');
 });
 
 function castType(type: string): ResourceType {
@@ -654,6 +878,7 @@ function castProject(project: ProjectListItem): WorkflowResource {
 		id: '',
 		name: '',
 		active: false,
+		activeVersionId: null,
 		createdAt: '',
 		updatedAt: '',
 		isArchived: false,
@@ -664,7 +889,7 @@ function castProject(project: ProjectListItem): WorkflowResource {
 	return resource;
 }
 
-function openDiffModal(id: string) {
+function openDiffModal(id: string, workflowStatus: SourceControlledFileStatus) {
 	telemetry.track('User clicks compare workflows', {
 		workflow_id: id,
 		context: 'source_control_push',
@@ -675,6 +900,7 @@ function openDiffModal(id: string) {
 		query: {
 			...route.query,
 			diff: id,
+			workflowStatus,
 			direction: 'push',
 		},
 	});
@@ -687,6 +913,20 @@ watchEffect(() => {
 	}
 });
 
+watch(
+	[
+		() => changes.value.currentWorkflow?.id,
+		() => activeTab.value,
+		() => visibleWorkflowRows.value.length,
+		() => workflowScroller.value,
+		() => isLoading.value,
+	],
+	() => {
+		void revealAndScrollToCurrentWorkflow();
+	},
+	{ immediate: true, flush: 'post' },
+);
+
 // Load data when modal opens
 onMounted(async () => {
 	// Always load fresh data to ensure workflow names are populated
@@ -695,22 +935,22 @@ onMounted(async () => {
 </script>
 
 <template>
-	<Modal
+	<N8nDialog
 		v-if="!isLoading"
-		width="812px"
-		:event-bus="data.eventBus"
-		:name="SOURCE_CONTROL_PUSH_MODAL_KEY"
-		:height="modalHeight"
-		:custom-class="$style.sourceControlPush"
-		:before-close="close"
+		:open="modalOpen"
+		size="2xlarge"
+		:container-class="$style.fixedHeight"
+		:data-test-id="`${SOURCE_CONTROL_PUSH_MODAL_KEY}-modal`"
+		:z-index="SOURCE_CONTROL_DIALOG_Z_INDEX"
+		@update:open="onDialogOpenUpdate"
 	>
-		<template #header>
-			<N8nHeading tag="h1" size="xlarge">
+		<N8nDialogHeader :class="$style.dialogHeader">
+			<N8nDialogTitle>
 				{{ i18n.baseText('settings.sourceControl.modals.push.title') }}
-			</N8nHeading>
+			</N8nDialogTitle>
 
 			<div
-				v-if="changes.workflow.length || changes.credential.length"
+				v-if="changes.workflow.length || changes.credential.length || changes.datatable.length"
 				:class="[$style.filtersRow]"
 				class="mt-l"
 			>
@@ -718,7 +958,7 @@ onMounted(async () => {
 					<N8nInput
 						v-model="search"
 						data-test-id="source-control-push-search"
-						placeholder="Filter by title"
+						:placeholder="i18n.baseText('settings.sourceControl.modals.push.search.placeholder')"
 						clearable
 						style="width: 234px"
 					>
@@ -726,58 +966,89 @@ onMounted(async () => {
 							<N8nIcon icon="search" />
 						</template>
 					</N8nInput>
-					<N8nPopover trigger="click" width="304" style="align-self: normal">
-						<template #reference>
+					<N8nPopover
+						width="304px"
+						:content-class="$style['popover-content']"
+						style="align-self: normal"
+						z-index="2000"
+					>
+						<template #trigger>
 							<N8nButton
+								variant="outline"
 								icon="funnel"
-								type="tertiary"
-								style="height: 100%"
+								:class="$style.filterButton"
 								:active="Boolean(filterCount)"
 								data-test-id="source-control-filter-dropdown"
 							>
-								<N8nBadge v-if="filterCount" theme="primary" class="mr-4xs">
+								<N8nBadge v-if="filterCount" variant="primary" class="mr-4xs">
 									{{ filterCount }}
 								</N8nBadge>
 							</N8nButton>
 						</template>
-						<N8nInputLabel
-							:label="i18n.baseText('workflows.filters.status')"
-							:bold="false"
-							size="small"
-							color="text-base"
-							class="mb-3xs"
-						/>
-						<N8nSelect
-							v-model="filters.status"
-							data-test-id="source-control-status-filter"
-							clearable
-						>
-							<N8nOption
-								v-for="option in statusFilterOptions"
-								:key="option.label"
-								data-test-id="source-control-status-filter-option"
-								v-bind="option"
+						<template #content>
+							<N8nInputLabel
+								:label="i18n.baseText('workflows.filters.status')"
+								:bold="false"
+								size="small"
+								color="text-base"
+								class="mb-3xs"
 							/>
-						</N8nSelect>
-						<N8nInputLabel
-							:label="i18n.baseText('forms.resourceFiltersDropdown.owner')"
-							:bold="false"
-							size="small"
-							color="text-base"
-							class="mb-3xs mt-3xs"
-						/>
-						<ProjectSharing
-							v-model="filters.project"
-							data-test-id="source-control-push-modal-project-search"
-							:projects="projectsForFilters"
-							:placeholder="i18n.baseText('forms.resourceFiltersDropdown.owner.placeholder')"
-							:empty-options-text="i18n.baseText('projects.sharing.noMatchingProjects')"
-						/>
-						<div v-if="filterCount" class="mt-s">
-							<N8nLink @click="resetFilters">
-								{{ i18n.baseText('forms.resourceFiltersDropdown.reset') }}
-							</N8nLink>
-						</div>
+							<N8nSelect
+								v-model="filters.status"
+								data-test-id="source-control-status-filter"
+								clearable
+							>
+								<N8nOption
+									v-for="option in statusFilterOptions"
+									:key="option.label"
+									data-test-id="source-control-status-filter-option"
+									v-bind="option"
+								/>
+							</N8nSelect>
+							<N8nInputLabel
+								:label="i18n.baseText('forms.resourceFiltersDropdown.owner')"
+								:bold="false"
+								size="small"
+								color="text-base"
+								class="mb-3xs mt-3xs"
+							/>
+							<ProjectSharing
+								v-model="filters.project"
+								data-test-id="source-control-push-modal-project-search"
+								clearable
+								:search-fn="searchFnForFilters"
+								:filter-fn="filterFnForFilters"
+								:placeholder="i18n.baseText('forms.resourceFiltersDropdown.owner.placeholder')"
+								:empty-options-text="i18n.baseText('projects.sharing.noMatchingProjects')"
+								@clear="clearProjectFilter"
+							/>
+							<N8nInputLabel
+								:label="i18n.baseText('generic.folder')"
+								:bold="false"
+								size="small"
+								color="text-base"
+								class="mb-3xs mt-3xs"
+							/>
+							<N8nSelect
+								v-model="filters.folder"
+								data-test-id="source-control-folder-filter"
+								clearable
+								filterable
+								:placeholder="i18n.baseText('generic.folder')"
+							>
+								<N8nOption
+									v-for="option in folderFilterOptions"
+									:key="option.value"
+									:label="option.label"
+									:value="option.value"
+								/>
+							</N8nSelect>
+							<div v-if="filterCount" class="mt-s">
+								<N8nLink @click="resetFilters">
+									{{ i18n.baseText('forms.resourceFiltersDropdown.reset') }}
+								</N8nLink>
+							</div>
+						</template>
 					</N8nPopover>
 				</div>
 			</div>
@@ -792,7 +1063,7 @@ onMounted(async () => {
 						<template #trailingContent>
 							<N8nIcon
 								icon="x"
-								title="Dismiss"
+								:title="i18n.baseText('generic.dismiss')"
 								size="medium"
 								type="secondary"
 								@click="projectAdminCalloutDismissed = true"
@@ -801,20 +1072,24 @@ onMounted(async () => {
 					</N8nCallout>
 				</template>
 			</template>
-		</template>
-		<template #content>
+		</N8nDialogHeader>
+		<N8nDialogBody>
 			<div style="display: flex; height: 100%">
 				<div :class="$style.tabs">
 					<template v-for="tab in tabs" :key="tab.value">
 						<button
 							type="button"
 							:class="[$style.tab, { [$style.tabActive]: activeTab === tab.value }]"
-							data-test-id="source-control-push-modal-tab"
+							:data-test-id="`source-control-push-modal-tab-${tab.value}`"
 							@click="activeTab = tab.value"
 						>
 							<div>{{ tab.label }}</div>
 							<N8nText tag="div" color="text-light">
-								{{ tab.selected }} / {{ tab.total }} selected
+								{{
+									i18n.baseText('settings.sourceControl.modals.push.selectedCount', {
+										interpolate: { selected: `${tab.selected}`, total: `${tab.total}` },
+									})
+								}}
 							</N8nText>
 						</button>
 					</template>
@@ -830,7 +1105,11 @@ onMounted(async () => {
 								:disabled="activeDataSourceFiltered.length === 0"
 								@update:model-value="onToggleSelectAll"
 							>
-								<N8nText> Title </N8nText>
+								<template #label>
+									<N8nText>{{
+										i18n.baseText('settings.sourceControl.modals.tableHeader.title')
+									}}</N8nText>
+								</template>
 							</N8nCheckbox>
 							<N8nInfoTip
 								v-if="filtersApplied"
@@ -860,82 +1139,166 @@ onMounted(async () => {
 								{{ filtersNoResultText }}
 							</N8nInfoTip>
 							<DynamicScroller
-								v-if="activeDataSourceFiltered.length"
+								v-if="activeRows.length"
+								ref="workflowScroller"
 								:class="[$style.scroller]"
-								:items="activeDataSourceFiltered"
+								:items="activeRows"
 								:min-item-size="57"
 								item-class="scrollerItem"
 							>
-								<template #default="{ item: file, active, index }">
+								<template #default="{ item: row, active, index }">
 									<DynamicScrollerItem
-										:item="file"
+										:item="row"
 										:active="active"
-										:size-dependencies="[file.name, file.id]"
+										:size-dependencies="[
+											row.type,
+											row.type === 'file' ? row.file.name : row.name,
+											row.id,
+											row.depth,
+										]"
 										:data-index="index"
 									>
-										<N8nCheckbox
-											:class="[$style.listItem]"
-											data-test-id="source-control-push-modal-file-checkbox"
-											:model-value="activeSelection.has(file.id)"
-											@update:model-value="toggleSelected(file.id)"
+										<div
+											v-if="row.type === 'folder'"
+											:class="[
+												$style.folderRow,
+												{ [$style.rowNoBorder]: index === activeRows.length - 1 },
+											]"
+											:style="{ paddingLeft: `${16 + row.depth * 16}px` }"
 										>
-											<span>
-												<N8nText tag="div" bold color="text-dark" :class="[$style.listItemName]">
-													{{ file.name || file.id }}
-												</N8nText>
-												<N8nText
-													v-if="file.updatedAt"
-													tag="p"
-													class="mt-0"
-													color="text-light"
-													size="small"
-												>
-													{{ renderUpdatedAt(file) }}
-												</N8nText>
-											</span>
-											<span :class="[$style.badges]">
-												<N8nBadge
-													v-if="changes.currentWorkflow && file.id === changes.currentWorkflow.id"
-													class="mr-2xs"
-												>
-													Current workflow
-												</N8nBadge>
-												<template
-													v-if="
-														file.type === SOURCE_CONTROL_FILE_TYPE.workflow ||
-														file.type === SOURCE_CONTROL_FILE_TYPE.credential
-													"
-												>
-													<ProjectCardBadge
-														v-if="file.project"
-														data-test-id="source-control-push-modal-project-badge"
-														:resource="castProject(file.project)"
-														:resource-type="castType(file.type)"
-														:resource-type-label="
-															i18n.baseText(`generic.${file.type}`).toLowerCase()
-														"
-														:personal-project="projectsStore.personalProject"
-														:show-badge-border="false"
-													/>
+											<N8nCheckbox
+												:class="$style.folderCheckbox"
+												data-test-id="source-control-push-modal-folder-checkbox"
+												:model-value="isFolderSelected(row.id)"
+												:indeterminate="isFolderSelectionIndeterminate(row.id)"
+												@update:model-value="toggleFolderSelection(row.id)"
+											>
+												<template #label>
+													<div :class="$style.folderLabel">
+														<N8nIcon icon="folder" color="text-light" size="small" />
+														<N8nText tag="span" color="text-light">
+															{{ row.name }}
+														</N8nText>
+														<button
+															type="button"
+															:class="$style.folderToggle"
+															data-test-id="source-control-push-modal-folder-toggle"
+															@click.stop.prevent="toggleFolderCollapse(row.id)"
+															@mousedown.stop.prevent
+															@mouseup.stop.prevent
+															@pointerdown.stop.prevent
+														>
+															<N8nIcon
+																:icon="isFolderCollapsed(row.id) ? 'chevron-right' : 'chevron-down'"
+																color="text-light"
+																size="small"
+															/>
+														</button>
+													</div>
 												</template>
-												<N8nBadge :theme="getStatusTheme(file.status)" style="height: 25px">
-													{{ getStatusText(file.status) }}
-												</N8nBadge>
-												<template v-if="isWorkflowDiffsEnabled">
-													<N8nTooltip
-														v-if="file.type === SOURCE_CONTROL_FILE_TYPE.workflow"
-														:content="i18n.baseText('workflowDiff.compare')"
-														placement="top"
-													>
-														<N8nIconButton
-															icon="file-diff"
-															type="secondary"
-															@click="openDiffModal(file.id)"
-														/>
-													</N8nTooltip>
+											</N8nCheckbox>
+										</div>
+										<div
+											v-else
+											:class="[
+												$style.fileRow,
+												{ [$style.rowNoBorder]: index === activeRows.length - 1 },
+											]"
+											:style="{ paddingLeft: `${row.depth * 16}px` }"
+											:data-workflow-id="
+												row.file.type === SOURCE_CONTROL_FILE_TYPE.workflow
+													? row.file.id
+													: undefined
+											"
+										>
+											<N8nCheckbox
+												:class="[$style.listItem]"
+												data-test-id="source-control-push-modal-file-checkbox"
+												:model-value="activeSelection.has(row.file.id)"
+												@update:model-value="toggleSelected(row.file.id)"
+											>
+												<template #label>
+													<div :class="$style.listItemContent">
+														<span>
+															<N8nText
+																tag="div"
+																bold
+																color="text-dark"
+																:class="[$style.listItemName]"
+															>
+																{{ row.file.name || row.file.id }}
+															</N8nText>
+															<N8nText
+																v-if="row.file.updatedAt"
+																tag="p"
+																class="mt-0"
+																color="text-light"
+																size="small"
+															>
+																{{ renderUpdatedAt(row.file) }}
+															</N8nText>
+														</span>
+														<span :class="[$style.badges]">
+															<N8nBadge
+																v-if="
+																	changes.currentWorkflow &&
+																	row.file.id === changes.currentWorkflow.id
+																"
+																class="mr-2xs"
+															>
+																{{
+																	i18n.baseText(
+																		'settings.sourceControl.modals.push.currentWorkflow',
+																	)
+																}}
+															</N8nBadge>
+															<template
+																v-if="
+																	row.file.type === SOURCE_CONTROL_FILE_TYPE.workflow ||
+																	row.file.type === SOURCE_CONTROL_FILE_TYPE.credential ||
+																	row.file.type === SOURCE_CONTROL_FILE_TYPE.datatable
+																"
+															>
+																<ProjectCardBadge
+																	v-if="row.file.project"
+																	data-test-id="source-control-push-modal-project-badge"
+																	:resource="castProject(row.file.project)"
+																	:resource-type="castType(row.file.type)"
+																	:resource-type-label="
+																		i18n.baseText(`generic.${row.file.type}`).toLowerCase()
+																	"
+																	:personal-project="projectsStore.personalProject"
+																	:show-badge-border="false"
+																/>
+															</template>
+															<N8nTooltip
+																:content="renderMovedTooltip(row.file)"
+																:disabled="!renderMovedTooltip(row.file)"
+																placement="top"
+															>
+																<N8nBadge :variant="getStatusTheme(row.file.status)" size="xsmall">
+																	{{ getStatusText(row.file.status) }}
+																</N8nBadge>
+															</N8nTooltip>
+															<template v-if="isWorkflowDiffsEnabled">
+																<N8nTooltip
+																	v-if="row.file.type === SOURCE_CONTROL_FILE_TYPE.workflow"
+																	:content="i18n.baseText('workflowDiff.compare')"
+																	placement="top"
+																>
+																	<N8nIconButton
+																		variant="outline"
+																		data-test-id="source-control-workflow-diff-button"
+																		icon="file-diff"
+																		@click="openDiffModal(row.file.id, row.file.status)"
+																	/>
+																</N8nTooltip>
+															</template>
+														</span>
+													</div>
 												</template>
-											</span>
-										</N8nCheckbox>
+											</N8nCheckbox>
+										</div>
 									</DynamicScrollerItem>
 								</template>
 							</DynamicScroller>
@@ -943,16 +1306,27 @@ onMounted(async () => {
 					</div>
 				</div>
 			</div>
-		</template>
-
-		<template #footer>
-			<N8nNotice v-if="userNotices.length" :compact="false" class="mt-0">
-				<N8nText bold size="medium">Changes to variables, tags, folders and projects </N8nText>
-				<br />
-				<template v-for="{ title, content } in userNotices" :key="title">
-					<N8nText bold size="small"> {{ title }}</N8nText>
-					<N8nText size="small"> : {{ content }}. </N8nText>
+		</N8nDialogBody>
+		<N8nDialogFooter :class="$style.dialogFooter">
+			<N8nNotice
+				v-if="userNotices.length || hasModifiedCredentialsSelected"
+				id="source-control-push-modal-notice"
+				:compact="false"
+				class="mt-0"
+			>
+				<template v-if="userNotices.length">
+					<N8nText bold size="medium">Changes to variables, tags, folders and projects </N8nText>
+					<br />
+					<template v-for="{ title, content } in userNotices" :key="title">
+						<N8nText bold size="small"> {{ title }}</N8nText>
+						<N8nText size="small">: {{ content }}. </N8nText>
+					</template>
+					<br v-if="hasModifiedCredentialsSelected" />
 				</template>
+
+				<N8nText v-if="hasModifiedCredentialsSelected" size="small">
+					{{ i18n.baseText('settings.sourceControl.modals.push.modifiedCredentialsNotice') }}
+				</N8nText>
 			</N8nNotice>
 
 			<N8nText bold tag="p">
@@ -970,8 +1344,8 @@ onMounted(async () => {
 					@keydown.enter.stop="onCommitKeyDownEnter"
 				/>
 				<N8nButton
+					variant="solid"
 					data-test-id="source-control-push-modal-submit"
-					type="primary"
 					:disabled="isSubmitDisabled"
 					size="large"
 					@click="commitAndPush"
@@ -980,11 +1354,16 @@ onMounted(async () => {
 					{{ selectedCount ? `(${selectedCount})` : undefined }}
 				</N8nButton>
 			</div>
-		</template>
-	</Modal>
+		</N8nDialogFooter>
+	</N8nDialog>
 </template>
 
 <style module lang="scss">
+.filterButton {
+	align-self: stretch;
+	height: auto;
+}
+
 .filtersRow {
 	display: flex;
 	align-items: center;
@@ -1012,21 +1391,21 @@ onMounted(async () => {
 	max-height: 100%;
 	scrollbar-color: var(--color--foreground) transparent;
 	outline: var(--border);
-
-	:global(.scrollerItem) {
-		&:last-child {
-			.listItem {
-				border-bottom: 0;
-			}
-		}
-	}
 }
 
 .listItem {
 	align-items: center;
 	padding: 10px 16px;
 	margin: 0;
-	border-bottom: var(--border);
+	border-bottom: 0;
+	width: 100%;
+
+	.listItemContent {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		width: 100%;
+	}
 
 	.listItemName {
 		line-clamp: 2;
@@ -1037,18 +1416,49 @@ onMounted(async () => {
 		-webkit-box-orient: vertical;
 		word-wrap: break-word; /* Important for long words! */
 	}
+}
 
-	:global(.el-checkbox__label) {
-		display: flex;
-		width: 100%;
-		justify-content: space-between;
-		align-items: center;
-		gap: 30px;
-	}
+.folderRow {
+	display: flex;
+	align-items: center;
+	padding: var(--spacing--2xs) var(--spacing--sm);
+	border-bottom: var(--border);
+}
 
-	:global(.el-checkbox__inner) {
-		transition: none;
-	}
+.folderCheckbox {
+	display: flex;
+	align-items: center;
+	width: 100%;
+	margin-bottom: 0;
+}
+
+.folderToggle {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	border: 0;
+	background: transparent;
+	padding: 0;
+	margin-left: var(--spacing--4xs);
+	cursor: pointer;
+}
+
+.folderLabel {
+	display: flex;
+	align-items: center;
+	gap: var(--spacing--4xs);
+}
+
+.fileRow {
+	box-sizing: border-box;
+	width: 100%;
+	border-bottom: var(--border);
+}
+
+.rowNoBorder {
+	border-bottom: 0;
 }
 
 .badges {
@@ -1061,17 +1471,22 @@ onMounted(async () => {
 	display: flex;
 	flex-direction: row;
 	justify-content: flex-end;
-	margin-top: 8px;
 }
 
-.sourceControlPush {
-	&:global(.el-dialog) {
-		margin: 0;
-	}
+.dialogHeader {
+	flex-direction: column;
+	align-items: stretch;
+}
 
-	:global(.el-dialog__header) {
-		padding-bottom: var(--spacing--xs);
-	}
+.dialogFooter {
+	flex-direction: column;
+	align-items: stretch;
+}
+
+.fixedHeight {
+	/* Previous dialog height. No spacing token for 850px. */
+	height: min(80vh, 850px);
+	overflow: hidden;
 }
 
 .table {
@@ -1121,5 +1536,9 @@ onMounted(async () => {
 .tabActive {
 	background-color: var(--color--background);
 	color: var(--color--text--shade-1);
+}
+
+.popover-content {
+	padding: var(--spacing--sm);
 }
 </style>

@@ -1,75 +1,24 @@
-import type { ImportWorkflowFromUrlDto } from '@n8n/api-types';
+import type { Logger } from '@n8n/backend-common';
 import type { AuthenticatedRequest, IExecutionResponse } from '@n8n/db';
-import axios from 'axios';
 import type { Response } from 'express';
-import { mock } from 'jest-mock-extended';
-
-import { BadRequestError } from '@/errors/response-errors/bad-request.error';
-import { NotFoundError } from '@/errors/response-errors/not-found.error';
-import type { ExecutionService } from '@/executions/execution.service';
+import { mock } from 'vitest-mock-extended';
 
 import { WorkflowsController } from '../workflows.controller';
 
-jest.mock('axios');
+import type { ExecutionService } from '@/executions/execution.service';
+import type { ProjectService } from '@/services/project.service.ee';
 
 describe('WorkflowsController', () => {
 	const controller = Object.create(WorkflowsController.prototype);
-	const axiosMock = axios.get as jest.Mock;
 	const req = mock<AuthenticatedRequest>();
 	const res = mock<Response>();
+	const projectService = mock<ProjectService>();
+	const logger = mock<Logger>();
 
-	describe('getFromUrl', () => {
-		describe('should return workflow data', () => {
-			it('when the URL points to a valid JSON file', async () => {
-				const mockWorkflowData = {
-					nodes: [],
-					connections: {},
-				};
-
-				axiosMock.mockResolvedValue({ data: mockWorkflowData });
-
-				const query: ImportWorkflowFromUrlDto = { url: 'https://example.com/workflow.json' };
-				const result = await controller.getFromUrl(req, res, query);
-
-				expect(result).toEqual(mockWorkflowData);
-				expect(axiosMock).toHaveBeenCalledWith(query.url);
-			});
-		});
-
-		describe('should throw a BadRequestError', () => {
-			const query: ImportWorkflowFromUrlDto = { url: 'https://example.com/invalid.json' };
-
-			it('when the URL does not point to a valid JSON file', async () => {
-				axiosMock.mockRejectedValue(new Error('Network Error'));
-
-				await expect(controller.getFromUrl(req, res, query)).rejects.toThrow(BadRequestError);
-				expect(axiosMock).toHaveBeenCalledWith(query.url);
-			});
-
-			it('when the data is not a valid n8n workflow JSON', async () => {
-				const invalidWorkflowData = {
-					nodes: 'not an array',
-					connections: 'not an object',
-				};
-
-				axiosMock.mockResolvedValue({ data: invalidWorkflowData });
-
-				await expect(controller.getFromUrl(req, res, query)).rejects.toThrow(BadRequestError);
-				expect(axiosMock).toHaveBeenCalledWith(query.url);
-			});
-
-			it('when the data is missing required fields', async () => {
-				const incompleteWorkflowData = {
-					nodes: [],
-					// Missing connections field
-				};
-
-				axiosMock.mockResolvedValue({ data: incompleteWorkflowData });
-
-				await expect(controller.getFromUrl(req, res, query)).rejects.toThrow(BadRequestError);
-				expect(axiosMock).toHaveBeenCalledWith(query.url);
-			});
-		});
+	beforeEach(() => {
+		controller.projectService = projectService;
+		controller.logger = logger;
+		vi.clearAllMocks();
 	});
 
 	describe('getLastSuccessfulExecution', () => {
@@ -99,10 +48,14 @@ describe('WorkflowsController', () => {
 			 * Assert
 			 */
 			expect(result).toEqual(mockExecution);
-			expect(executionService.getLastSuccessfulExecution).toHaveBeenCalledWith(workflowId);
+			expect(executionService.getLastSuccessfulExecution).toHaveBeenCalledWith(
+				workflowId,
+				req.user,
+				undefined,
+			);
 		});
 
-		it('should throw NotFoundError when no successful execution exists', async () => {
+		it('should return null when no successful execution exists', async () => {
 			/**
 			 * Arrange
 			 */
@@ -112,12 +65,19 @@ describe('WorkflowsController', () => {
 			controller.executionService = executionService;
 
 			/**
-			 * Act & Assert
+			 * Act
 			 */
-			await expect(controller.getLastSuccessfulExecution(req, res, workflowId)).rejects.toThrow(
-				NotFoundError,
+			const result = await controller.getLastSuccessfulExecution(req, res, workflowId);
+
+			/**
+			 * Assert
+			 */
+			expect(result).toBeNull();
+			expect(executionService.getLastSuccessfulExecution).toHaveBeenCalledWith(
+				workflowId,
+				req.user,
+				undefined,
 			);
-			expect(executionService.getLastSuccessfulExecution).toHaveBeenCalledWith(workflowId);
 		});
 	});
 });

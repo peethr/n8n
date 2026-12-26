@@ -1,24 +1,27 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import NodeIcon from '@/components/NodeIcon.vue';
+import NodeIcon from '@/app/components/NodeIcon.vue';
 import CredentialPicker from '@/features/credentials/components/CredentialPicker/CredentialPicker.vue';
 import IconSuccess from './IconSuccess.vue';
-import { getAppNameFromNodeName } from '@/utils/nodeTypesUtils';
-import { formatList } from '@/utils/formatters/listFormatter';
-import { useNodeTypesStore } from '@/stores/nodeTypes.store';
+import { getAppNameFromNodeName } from '@/app/utils/nodeTypesUtils';
+import { formatList } from '@/app/utils/formatters/listFormatter';
+import { useNodeTypesStore } from '@/app/stores/nodeTypes.store';
 import type { BaseNode, CredentialUsages } from '../templates.types';
-import { useI18n } from '@n8n/i18n';
-import { useTelemetry } from '@/composables/useTelemetry';
+import { useI18n, type BaseTextKey } from '@n8n/i18n';
+import { useTelemetry } from '@n8n/composables/useTelemetry';
 import type { TemplateCredentialKey } from '../utils/templateTransforms';
 import { I18nT } from 'vue-i18n';
+import type { SetupCredentialsModalSource } from './SetupWorkflowCredentialsModal.vue';
 
-import { N8nHeading } from '@n8n/design-system';
+import { N8nText } from '@n8n/design-system';
 // Props
 const props = withDefaults(
 	defineProps<{
 		order: number;
 		credentials: CredentialUsages;
 		selectedCredentialId: string | null;
+		source?: SetupCredentialsModalSource;
+		credentialModalAppendToBody?: boolean;
 	}>(),
 	{
 		selectedCredentialId: null,
@@ -55,6 +58,13 @@ const nodeNames = computed(() => {
 	});
 });
 
+const credentialDescriptionKey = computed(() => {
+	if (props.source === 'builder') {
+		return 'templateSetup.credential.description.builder' as BaseTextKey;
+	}
+	return 'templateSetup.credential.description' as BaseTextKey;
+});
+
 //#endregion Computed
 
 //#region Methods
@@ -72,18 +82,18 @@ const onCredentialModalOpened = () => {
 
 <template>
 	<li :class="$style.container" data-test-id="setup-credentials-form-step">
-		<N8nHeading tag="h2" size="large">
+		<N8nText tag="h2" step="lg">
 			<div v-if="nodeType" :class="$style.heading" data-test-id="credential-step-heading">
 				<span :class="$style.headingOrder">{{ order }}.</span>
 				<span :class="$style.headingIcon"><NodeIcon :node-type="nodeType" /></span>
 				{{ appName }}
 			</div>
-		</N8nHeading>
+		</N8nText>
 
 		<p :class="$style.description" data-test-id="credential-step-description">
 			<I18nT
 				tag="span"
-				keypath="templateSetup.credential.description"
+				:keypath="credentialDescriptionKey"
 				:plural="credentials.usedBy.length"
 				scope="global"
 			>
@@ -97,6 +107,7 @@ const onCredentialModalOpened = () => {
 				:app-name="appName"
 				:credential-type="props.credentials.credentialType"
 				:selected-credential-id="selectedCredentialId"
+				:credential-modal-append-to-body="credentialModalAppendToBody"
 				@credential-selected="
 					emit('credentialSelected', {
 						credentialUsageKey: $props.credentials.key,
@@ -131,7 +142,7 @@ const onCredentialModalOpened = () => {
 }
 
 .headingOrder {
-	font-weight: var(--font-weight--bold);
+	font-weight: var(--font-weight--medium);
 	margin-right: var(--spacing--xs);
 }
 

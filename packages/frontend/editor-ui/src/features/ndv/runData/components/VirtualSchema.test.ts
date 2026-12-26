@@ -1,38 +1,52 @@
 import {
 	createTestNode,
+	createTestWorkflow,
 	defaultNodeDescriptions,
 	mockNodeTypeDescription,
 } from '@/__tests__/mocks';
 import { createComponentRenderer } from '@/__tests__/render';
 import VirtualSchema from './VirtualSchema.vue';
-import * as nodeHelpers from '@/composables/useNodeHelpers';
-import { useTelemetry } from '@/composables/useTelemetry';
+import * as nodeHelpers from '@/app/composables/useNodeHelpers';
+import * as dataSchema from '@/app/composables/useDataSchema';
+import { useTelemetry } from '@n8n/composables/useTelemetry';
+import * as calloutHelpers from '@/app/composables/useCalloutHelpers';
 import {
 	IF_NODE_TYPE,
 	MANUAL_TRIGGER_NODE_TYPE,
 	SET_NODE_TYPE,
 	SPLIT_IN_BATCHES_NODE_TYPE,
-} from '@/constants';
-import type { IWorkflowDb } from '@/Interface';
+} from '@/app/constants';
 import { useNDVStore } from '@/features/ndv/shared/ndv.store';
-import { useNodeTypesStore } from '@/stores/nodeTypes.store';
-import { useWorkflowsStore } from '@/stores/workflows.store';
+import { useNodeTypesStore } from '@/app/stores/nodeTypes.store';
+import { useWorkflowsStore } from '@/app/stores/workflows.store';
+import {
+	useWorkflowDocumentStore,
+	createWorkflowDocumentId,
+} from '@/app/stores/workflowDocument.store';
 import { createTestingPinia } from '@pinia/testing';
 import { fireEvent } from '@testing-library/dom';
 import { userEvent } from '@testing-library/user-event';
 import { cleanup, waitFor } from '@testing-library/vue';
-import {
-	createResultOk,
-	NodeConnectionTypes,
-	type IBinaryData,
-	type INodeExecutionData,
-} from 'n8n-workflow';
+import { computed, reactive, shallowRef } from 'vue';
+import { WorkflowDocumentStoreKey } from '@/app/constants/injectionKeys';
+import { createResultOk } from '@n8n/utils/result';
+import { NodeConnectionTypes, type IBinaryData, type INodeExecutionData } from 'n8n-workflow';
 import { setActivePinia } from 'pinia';
 import { mock } from 'vitest-mock-extended';
-import { defaultSettings } from '@/__tests__/defaults';
-import { usePostHog } from '@/stores/posthog.store';
-import { useSchemaPreviewStore } from '@/stores/schemaPreview.store';
-import { useSettingsStore } from '@/stores/settings.store';
+import { defaultSettings } from '@n8n/frontend-test-utils';
+import { usePostHog } from '@/app/stores/posthog.store';
+import { useSchemaPreviewStore } from '@/features/ndv/runData/schemaPreview.store';
+import { useSettingsStore } from '@n8n/stores/settings.store';
+
+// Instantiates a store that derives the workflow id from the route. These tests run
+// without a router, so resolve the id directly.
+vi.mock('@/app/composables/useWorkflowId', async () => {
+	const { computed } = await import('vue');
+	return {
+		useWorkflowId: () => computed(() => ''),
+		useRouteWorkflowId: () => computed(() => ''),
+	};
+});
 
 const mockNode1 = createTestNode({
 	name: 'Manual Trigger',
@@ -97,6 +111,13 @@ const customerDatastoreNode = createTestNode({
 	disabled: false,
 });
 
+const mergeNode = createTestNode({
+	name: 'Merge',
+	type: 'n8n-nodes-base.merge',
+	typeVersion: 3,
+	disabled: false,
+});
+
 const defaultNodes = [
 	{ name: 'Manual Trigger', indicies: [], depth: 1 },
 	{ name: 'Set2', indicies: [], depth: 2 },
@@ -122,6 +143,8 @@ const mockI18nKeys: Record<string, string> = {
 		'The fields below come from the last successful execution. {execute} to refresh them.',
 	'dataMapping.schemaView.previewLastExecution.executePreviousNodes': 'Execute node',
 	'dataMapping.schemaView.preview.executeNode': 'Execute the node',
+	'dataMapping.schemaView.mergeNotice':
+		'This schema shows fields from multiple items. Some fields may be absent in individual items.',
 	'node.disabled': 'Deactivated',
 	'ndv.input.noOutputData.executePrevious': 'Execute previous nodes',
 	'ndv.search.noNodeMatch.title': 'No matching nodes',
@@ -131,10 +154,9 @@ const mockI18nKeys: Record<string, string> = {
 };
 
 async function setupStore() {
-	const workflow = {
+	const workflow = createTestWorkflow({
 		id: '123',
 		name: 'Test Workflow',
-		connections: {},
 		active: true,
 		nodes: [
 			mockNode1,
@@ -146,8 +168,9 @@ async function setupStore() {
 			nodeWithCredential,
 			splitInBatchesNode,
 			customerDatastoreNode,
+			mergeNode,
 		],
-	};
+	});
 
 	const pinia = createTestingPinia({ stubActions: false });
 	setActivePinia(pinia);
@@ -155,7 +178,8 @@ async function setupStore() {
 	const workflowsStore = useWorkflowsStore();
 	const nodeTypesStore = useNodeTypesStore();
 	const settingsStore = useSettingsStore();
-	const ndvStore = useNDVStore();
+	workflowsStore.setWorkflowId(workflow.id);
+	const ndvStore = useNDVStore(createWorkflowDocumentId(workflow.id));
 	settingsStore.setSettings(defaultSettings);
 
 	nodeTypesStore.setNodeTypes([
@@ -180,11 +204,49 @@ async function setupStore() {
 			name: 'n8n-nodes-base.n8nTrainingCustomerDatastore',
 			outputs: [NodeConnectionTypes.Main],
 		}),
+		mockNodeTypeDescription({
+			name: 'n8n-nodes-base.merge',
+			outputs: [NodeConnectionTypes.Main],
+		}),
 	]);
-	workflowsStore.workflow = workflow as IWorkflowDb;
+	const workflowDocumentStore = useWorkflowDocumentStore(createWorkflowDocumentId(workflow.id));
+	workflowDocumentStore.hydrate(workflow);
 	ndvStore.setActiveNodeName('Test Node Name', 'other');
 
 	return pinia;
+}
+
+function pinData(node: { name: string }, data: INodeExecutionData[]) {
+	const workflowsStore = useWorkflowsStore();
+	const workflowDocumentStore = useWorkflowDocumentStore(
+		createWorkflowDocumentId(workflowsStore.workflowId),
+	);
+	workflowDocumentStore.pinNodeData(node.name, data);
+}
+
+function spyOnGetSchemaForExecutionData() {
+	const originalUseDataSchema = dataSchema.useDataSchema;
+	const spy = vi.fn();
+	vi.spyOn(dataSchema, 'useDataSchema').mockImplementation(() => {
+		const original = originalUseDataSchema();
+		spy.mockImplementation(original.getSchemaForExecutionData);
+		return { ...original, getSchemaForExecutionData: spy };
+	});
+	return spy;
+}
+
+function mockReactiveNodeOutputData(outputDataByNodeName: Record<string, INodeExecutionData[]>) {
+	const originalNodeHelpers = nodeHelpers.useNodeHelpers();
+	vi.spyOn(nodeHelpers, 'useNodeHelpers').mockImplementation(() => {
+		return {
+			...originalNodeHelpers,
+			getLastRunIndexWithData: vi.fn((nodeName: string) =>
+				outputDataByNodeName[nodeName] ? 0 : -1,
+			),
+			hasNodeExecuted: vi.fn((nodeName: string) => Boolean(outputDataByNodeName[nodeName])),
+			getNodeInputData: vi.fn((node) => outputDataByNodeName[node.name] ?? []),
+		};
+	});
 }
 
 function mockNodeOutputData(nodeName: string, data: INodeExecutionData[], outputIndex = 0) {
@@ -221,6 +283,7 @@ describe('VirtualSchema.vue', () => {
 	const DynamicScrollerItemStub = {
 		template: '<slot></slot>',
 	};
+
 	const NoticeStub = {
 		template: '<div v-bind="$attrs"><slot></slot></div>',
 	};
@@ -230,11 +293,34 @@ describe('VirtualSchema.vue', () => {
 			'<button v-bind="$attrs" @click="(e) => { e.stopPropagation(); $emit(\'click\', e); }"><slot></slot></button>',
 	};
 
+	const N8nCalloutStub = {
+		template:
+			'<div class="n8n-callout" v-bind="$attrs"><slot></slot><slot name="trailingContent"></slot></div>',
+	};
+
+	const NodeIconStub = {
+		template: '<node-icon-stub :node-type="nodeType.name" :size="size"></node-icon-stub>',
+		props: ['node-type', 'size'],
+	};
+
 	beforeEach(async () => {
 		cleanup();
 		vi.resetAllMocks();
 		vi.setSystemTime('2025-01-01');
 		const pinia = await setupStore();
+
+		vi.spyOn(calloutHelpers, 'useCalloutHelpers').mockReturnValue({
+			isCalloutDismissed: vi.fn(() => false),
+			dismissCallout: vi.fn(),
+			openSampleWorkflowTemplate: vi.fn(),
+			isRagStarterCalloutVisible: computed(() => false),
+		});
+
+		const workflowsStore = useWorkflowsStore();
+		const workflowDocumentStore = useWorkflowDocumentStore(
+			createWorkflowDocumentId(workflowsStore.workflowId),
+		);
+		workflowDocumentStore.setActiveState({ activeVersionId: 'v1', activeVersion: null });
 
 		renderComponent = createComponentRenderer(VirtualSchema, {
 			global: {
@@ -243,11 +329,12 @@ describe('VirtualSchema.vue', () => {
 					DynamicScrollerItem: DynamicScrollerItemStub,
 					N8nIcon: true,
 					N8nLink: N8nLinkStub,
+					N8nCallout: N8nCalloutStub,
 					Notice: NoticeStub,
-					NodeIcon: {
-						template: '<node-icon-stub :node-type="nodeType.name" :size="size"></node-icon-stub>',
-						props: ['node-type', 'size'],
-					},
+					NodeIcon: NodeIconStub,
+				},
+				provide: {
+					[WorkflowDocumentStoreKey as symbol]: shallowRef(workflowDocumentStore),
 				},
 				mocks: {
 					$locale: {
@@ -288,37 +375,31 @@ describe('VirtualSchema.vue', () => {
 	});
 
 	it('renders schema for data', async () => {
-		useWorkflowsStore().pinData({
-			node: mockNode1,
-			data: [
-				{ json: { name: 'John', age: 22, hobbies: ['surfing', 'traveling'] } },
-				{ json: { name: 'Joe', age: 33, hobbies: ['skateboarding', 'gaming'] } },
-			],
-		});
-		useWorkflowsStore().pinData({
-			node: mockNode2,
-			data: [
-				{ json: { name: 'John', age: 22, hobbies: ['surfing', 'traveling'] } },
-				{ json: { name: 'Joe', age: 33, hobbies: ['skateboarding', 'gaming'] } },
-			],
-		});
+		pinData(mockNode1, [
+			{ json: { name: 'John', age: 22, hobbies: ['surfing', 'traveling'] } },
+			{ json: { name: 'Joe', age: 33, hobbies: ['skateboarding', 'gaming'] } },
+		]);
+		pinData(mockNode2, [
+			{ json: { name: 'John', age: 22, hobbies: ['surfing', 'traveling'] } },
+			{ json: { name: 'Joe', age: 33, hobbies: ['skateboarding', 'gaming'] } },
+		]);
 
 		const { getAllByTestId } = renderComponent();
 		await waitFor(() => {
-			const headers = getAllByTestId('run-data-schema-header');
-			expect(headers.length).toBe(3);
-			expect(headers[0]).toHaveTextContent('Manual Trigger');
-			expect(headers[0]).toHaveTextContent('2 items');
-			expect(headers[1]).toHaveTextContent('Set2');
-
-			const items = getAllByTestId('run-data-schema-item');
-
-			expect(items[0]).toHaveTextContent('nameJohn');
-			expect(items[1]).toHaveTextContent('age22');
-			expect(items[2]).toHaveTextContent('hobbies');
-			expect(items[3]).toHaveTextContent('hobbies[0]surfing');
-			expect(items[4]).toHaveTextContent('hobbies[1]traveling');
+			expect(getAllByTestId('run-data-schema-item')[4]).toHaveTextContent('hobbies[1]traveling');
 		});
+
+		const headers = getAllByTestId('run-data-schema-header');
+		expect(headers).toHaveLength(3);
+		expect(headers[0]).toHaveTextContent('Manual Trigger');
+		expect(headers[0]).toHaveTextContent('2 items');
+		expect(headers[1]).toHaveTextContent('Set2');
+
+		const items = getAllByTestId('run-data-schema-item');
+		expect(items[0]).toHaveTextContent('nameJohn');
+		expect(items[1]).toHaveTextContent('age22');
+		expect(items[2]).toHaveTextContent('hobbies');
+		expect(items[3]).toHaveTextContent('hobbies[0]surfing');
 	});
 
 	it('renders schema in output pane', async () => {
@@ -343,23 +424,20 @@ describe('VirtualSchema.vue', () => {
 	});
 
 	it('renders schema with spaces and dots', async () => {
-		useWorkflowsStore().pinData({
-			node: mockNode1,
-			data: [
-				{
-					json: {
-						'hello world': [
-							{
-								test: {
-									'more to think about': 1,
-								},
-								'test.how': 'ignore',
+		pinData(mockNode1, [
+			{
+				json: {
+					'hello world': [
+						{
+							test: {
+								'more to think about': 1,
 							},
-						],
-					},
+							'test.how': 'ignore',
+						},
+					],
 				},
-			],
-		});
+			},
+		]);
 
 		const { container, getAllByTestId } = renderComponent();
 
@@ -372,10 +450,7 @@ describe('VirtualSchema.vue', () => {
 	});
 
 	it('renders no data to show for data empty objects', async () => {
-		useWorkflowsStore().pinData({
-			node: mockNode1,
-			data: [{ json: {} }, { json: {} }],
-		});
+		pinData(mockNode1, [{ json: {} }, { json: {} }]);
 
 		const { getAllByText } = renderComponent();
 		await waitFor(() =>
@@ -385,10 +460,7 @@ describe('VirtualSchema.vue', () => {
 
 	// this can happen when setting the output to [{}]
 	it('renders empty state to show for empty data', async () => {
-		useWorkflowsStore().pinData({
-			node: mockNode1,
-			data: [{} as INodeExecutionData],
-		});
+		pinData(mockNode1, [{} as INodeExecutionData]);
 
 		const { getAllByText } = renderComponent({ props: { paneType: 'output' } });
 		await waitFor(() =>
@@ -423,10 +495,9 @@ describe('VirtualSchema.vue', () => {
 		});
 
 		await waitFor(() => {
-			const headers = getAllByTestId('run-data-schema-header');
-			expect(headers[0]).toHaveTextContent('If');
-			expect(headers[0]).toHaveTextContent('2 items');
+			expect(getAllByTestId('run-data-schema-header')[0]).toHaveTextContent('2 items');
 		});
+		expect(getAllByTestId('run-data-schema-header')[0]).toHaveTextContent('If');
 	});
 
 	it('renders schema for specific output branch when outputIndex is specified', async () => {
@@ -456,13 +527,14 @@ describe('VirtualSchema.vue', () => {
 		});
 
 		await waitFor(() => {
-			const headers = getAllByTestId('run-data-schema-header');
-			expect(headers[0]).toHaveTextContent('If');
-			expect(headers[0]).toHaveTextContent('1 item');
-
-			const items = getAllByTestId('run-data-schema-item');
-			expect(items[0]).toHaveTextContent('doneItemsdone branch data');
+			expect(getAllByTestId('run-data-schema-item')[0]).toHaveTextContent(
+				'doneItemsdone branch data',
+			);
 		});
+
+		const headers = getAllByTestId('run-data-schema-header');
+		expect(headers[0]).toHaveTextContent('If');
+		expect(headers[0]).toHaveTextContent('1 item');
 	});
 
 	it('renders previous nodes schema for AI tools', async () => {
@@ -485,11 +557,11 @@ describe('VirtualSchema.vue', () => {
 		});
 
 		await waitFor(() => {
-			const headers = getAllByTestId('run-data-schema-header');
-			expect(headers[0]).toHaveTextContent('If');
-			expect(headers[0]).toHaveTextContent('2 items');
-			expect(headers[0]).toMatchSnapshot();
+			expect(getAllByTestId('run-data-schema-header')[0]).toHaveTextContent('2 items');
 		});
+		const headers = getAllByTestId('run-data-schema-header');
+		expect(headers[0]).toHaveTextContent('If');
+		expect(headers[0]).toMatchSnapshot();
 	});
 
 	it('renders its own data for AI tools in debug mode', async () => {
@@ -509,10 +581,10 @@ describe('VirtualSchema.vue', () => {
 	test.each([[[{ tx: false }, { tx: false }]], [[{ tx: '' }, { tx: '' }]], [[{ tx: [] }]]])(
 		'renders schema instead of showing no data for %o',
 		async (data) => {
-			useWorkflowsStore().pinData({
-				node: mockNode1,
-				data: data.map((item) => ({ json: item })),
-			});
+			pinData(
+				mockNode1,
+				data.map((item) => ({ json: item })),
+			);
 
 			const { getAllByTestId } = renderComponent();
 			await waitFor(() =>
@@ -522,15 +594,8 @@ describe('VirtualSchema.vue', () => {
 	);
 
 	it('should filter invalid connections', async () => {
-		const { pinData } = useWorkflowsStore();
-		pinData({
-			node: mockNode1,
-			data: [{ json: { tx: 1 } }],
-		});
-		pinData({
-			node: mockNode2,
-			data: [{ json: { tx: 2 } }],
-		});
+		pinData(mockNode1, [{ json: { tx: 1 } }]);
+		pinData(mockNode2, [{ json: { tx: 2 } }]);
 
 		const { getAllByTestId } = renderComponent({
 			props: {
@@ -550,7 +615,7 @@ describe('VirtualSchema.vue', () => {
 	});
 
 	it('should show connections', async () => {
-		const ndvStore = useNDVStore();
+		const ndvStore = useNDVStore(createWorkflowDocumentId('123'));
 		vi.spyOn(ndvStore, 'ndvNodeInputNumber', 'get').mockReturnValue({
 			[defaultNodes[0].name]: [0],
 			[defaultNodes[1].name]: [0, 1, 2],
@@ -568,10 +633,28 @@ describe('VirtualSchema.vue', () => {
 
 	describe('telemetry', () => {
 		function dragDropPill(pill: HTMLElement) {
-			const ndvStore = useNDVStore();
+			const ndvStore = useNDVStore(createWorkflowDocumentId('123'));
 			const reset = vi.spyOn(ndvStore, 'resetMappingTelemetry');
-			fireEvent(pill, new MouseEvent('mousedown', { bubbles: true, button: 0, buttons: 1 }));
-			fireEvent(window, new MouseEvent('mousemove', { bubbles: true, button: 0, buttons: 1 }));
+			fireEvent(
+				pill,
+				new MouseEvent('mousedown', {
+					bubbles: true,
+					button: 0,
+					buttons: 1,
+					clientX: 100,
+					clientY: 100,
+				}),
+			);
+			fireEvent(
+				window,
+				new MouseEvent('mousemove', {
+					bubbles: true,
+					button: 0,
+					buttons: 1,
+					clientX: 120,
+					clientY: 120,
+				}),
+			);
 			expect(reset).toHaveBeenCalled();
 
 			vi.useRealTimers();
@@ -582,10 +665,7 @@ describe('VirtualSchema.vue', () => {
 		}
 
 		it('should track data pill drag and drop', async () => {
-			useWorkflowsStore().pinData({
-				node: mockNode1,
-				data: [{ json: { name: 'John', age: 22, hobbies: ['surfing', 'traveling'] } }],
-			});
+			pinData(mockNode1, [{ json: { name: 'John', age: 22, hobbies: ['surfing', 'traveling'] } }]);
 			const telemetry = useTelemetry();
 			const trackSpy = vi.spyOn(telemetry, 'track');
 
@@ -665,14 +745,8 @@ describe('VirtualSchema.vue', () => {
 	});
 
 	it('should expand all nodes when searching', async () => {
-		useWorkflowsStore().pinData({
-			node: mockNode1,
-			data: [{ json: { name: 'John' } }],
-		});
-		useWorkflowsStore().pinData({
-			node: mockNode2,
-			data: [{ json: { name: 'John' } }],
-		});
+		pinData(mockNode1, [{ json: { name: 'John' } }]);
+		pinData(mockNode2, [{ json: { name: 'John' } }]);
 
 		const { getAllByTestId, queryAllByTestId, rerender, container } = renderComponent();
 
@@ -694,11 +768,103 @@ describe('VirtualSchema.vue', () => {
 		expect(container).toMatchSnapshot();
 	});
 
-	it('renders preview schema when enabled and available', async () => {
-		useWorkflowsStore().pinData({
-			node: mockNode2,
-			data: [],
+	it('should not build the output pane schema again when the search changes', async () => {
+		const getSchemaForExecutionDataSpy = spyOnGetSchemaForExecutionData();
+
+		const { getAllByTestId, rerender } = renderComponent({
+			props: {
+				nodes: [],
+				paneType: 'output',
+				node: mockNode1,
+				data: [{ name: 'John', age: 22 }],
+			},
 		});
+
+		await waitFor(() => expect(getAllByTestId('run-data-schema-item')).toHaveLength(2));
+		const callCount = getSchemaForExecutionDataSpy.mock.calls.length;
+		expect(callCount).toBeGreaterThan(0);
+
+		await rerender({ search: 'John' });
+		await waitFor(() => expect(getAllByTestId('run-data-schema-item')).toHaveLength(1));
+		await rerender({ search: 'age' });
+		await waitFor(() =>
+			expect(getAllByTestId('run-data-schema-item')[0]).toHaveTextContent('age22'),
+		);
+
+		expect(getSchemaForExecutionDataSpy).toHaveBeenCalledTimes(callCount);
+	});
+
+	it('should not build the input pane schemas again when the search changes', async () => {
+		const getSchemaForExecutionDataSpy = spyOnGetSchemaForExecutionData();
+		pinData(mockNode1, [{ json: { name: 'John' } }]);
+		pinData(mockNode2, [{ json: { city: 'Berlin' } }]);
+
+		const { getAllByTestId, rerender } = renderComponent();
+
+		await waitFor(() => expect(getAllByTestId('run-data-schema-header')).toHaveLength(3));
+		const callCount = getSchemaForExecutionDataSpy.mock.calls.length;
+		expect(callCount).toBeGreaterThan(0);
+
+		await rerender({ search: 'John' });
+		await rerender({ search: 'Berlin' });
+		await waitFor(() =>
+			expect(getAllByTestId('run-data-schema-item')[0]).toHaveTextContent('cityBerlin'),
+		);
+
+		expect(getSchemaForExecutionDataSpy).toHaveBeenCalledTimes(callCount);
+	});
+
+	it('should leave out an input node without a search match', async () => {
+		pinData(mockNode1, [{ json: { name: 'John' } }]);
+		pinData(mockNode2, [{ json: { city: 'Berlin' } }]);
+
+		const { getAllByTestId, rerender } = renderComponent();
+
+		await waitFor(() => expect(getAllByTestId('run-data-schema-header')).toHaveLength(3));
+
+		await rerender({ search: 'Berlin' });
+
+		await waitFor(() => {
+			const headers = getAllByTestId('run-data-schema-header');
+			expect(headers.some((header) => header.textContent?.includes('Set2'))).toBe(true);
+			expect(headers.some((header) => header.textContent?.includes('Manual Trigger'))).toBe(false);
+		});
+	});
+
+	it('should build the input pane schema again when run data of a later node changes', async () => {
+		const outputDataByNodeName = reactive<Record<string, INodeExecutionData[]>>({
+			[mockNode1.name]: [{ json: { name: 'John' } }],
+			[mockNode2.name]: [{ json: { city: 'Berlin' } }],
+		});
+		mockReactiveNodeOutputData(outputDataByNodeName);
+
+		const { getAllByTestId } = renderComponent();
+
+		await waitFor(() => expect(getAllByTestId('run-data-schema-header')).toHaveLength(3));
+		const set2Header = getAllByTestId('run-data-schema-header')[1];
+		expect(set2Header).toHaveTextContent('Set2');
+		await userEvent.click(set2Header);
+		await waitFor(() =>
+			expect(
+				getAllByTestId('run-data-schema-item').some((item) =>
+					item.textContent?.includes('cityBerlin'),
+				),
+			).toBe(true),
+		);
+
+		outputDataByNodeName[mockNode2.name] = [{ json: { country: 'Germany' } }];
+
+		await waitFor(() =>
+			expect(
+				getAllByTestId('run-data-schema-item').some((item) =>
+					item.textContent?.includes('countryGermany'),
+				),
+			).toBe(true),
+		);
+	});
+
+	it('renders preview schema when enabled and available', async () => {
+		pinData(mockNode2, []);
 		const posthogStore = usePostHog();
 		vi.spyOn(posthogStore, 'isVariantEnabled').mockReturnValue(true);
 		const schemaPreviewStore = useSchemaPreviewStore();
@@ -734,10 +900,7 @@ describe('VirtualSchema.vue', () => {
 	});
 
 	it('renders variables and context section', async () => {
-		useWorkflowsStore().pinData({
-			node: mockNode1,
-			data: [],
-		});
+		pinData(mockNode1, []);
 
 		const { getAllByTestId, container } = renderComponent({
 			props: {
@@ -770,10 +933,9 @@ describe('VirtualSchema.vue', () => {
 	});
 
 	it('renders schema for empty objects and arrays', async () => {
-		useWorkflowsStore().pinData({
-			node: mockNode1,
-			data: [{ json: { empty: {}, emptyArray: [], nested: [{ empty: {}, emptyArray: [] }] } }],
-		});
+		pinData(mockNode1, [
+			{ json: { empty: {}, emptyArray: [], nested: [{ empty: {}, emptyArray: [] }] } },
+		]);
 
 		const { container, getAllByTestId } = renderComponent({
 			props: {
@@ -821,17 +983,15 @@ describe('VirtualSchema.vue', () => {
 			},
 		});
 
+		// The data comes from output 0 even with outputIndex set to 1.
 		await waitFor(() => {
-			const headers = getAllByTestId('run-data-schema-header');
-			expect(headers[0]).toHaveTextContent('If');
-			// Should show 2 items from output 0, not filtered by outputIndex: 1
-			expect(headers[0]).toHaveTextContent('2 items');
-
-			const items = getAllByTestId('run-data-schema-item');
-			// Should show the data from output 0
-			expect(items[0]).toHaveTextContent('id1');
-			expect(items[1]).toHaveTextContent('nameJohn');
+			expect(getAllByTestId('run-data-schema-item')[1]).toHaveTextContent('nameJohn');
 		});
+
+		const headers = getAllByTestId('run-data-schema-header');
+		expect(headers[0]).toHaveTextContent('If');
+		expect(headers[0]).toHaveTextContent('2 items');
+		expect(getAllByTestId('run-data-schema-item')[0]).toHaveTextContent('id1');
 	});
 
 	it('renders schema for loop node done-branch with correct filtering', async () => {
@@ -883,20 +1043,15 @@ describe('VirtualSchema.vue', () => {
 			},
 		});
 
+		// The done branch has one item. The loop branch has six.
 		await waitFor(() => {
-			const headers = getAllByTestId('run-data-schema-header');
-			expect(headers).toHaveLength(3); // Customer Datastore, SplitInBatches, and Variables
-
-			// Check Customer Datastore (first header)
-			expect(headers[0]).toHaveTextContent('Customer Datastore');
-
-			// Check SplitInBatches shows only 1 item from the done branch (not 6 from loop branch)
-			expect(headers[1]).toHaveTextContent('SplitInBatches');
-			expect(headers[1]).toHaveTextContent('1 item');
-
-			// This is the key assertion: the SplitInBatches node shows "1 item" instead of "6 items"
-			// which proves that the outputIndex filtering is working correctly for the done branch
+			expect(getAllByTestId('run-data-schema-header')[1]).toHaveTextContent('1 item');
 		});
+
+		const headers = getAllByTestId('run-data-schema-header');
+		expect(headers).toHaveLength(3);
+		expect(headers[0]).toHaveTextContent('Customer Datastore');
+		expect(headers[1]).toHaveTextContent('SplitInBatches');
 	});
 
 	describe('previewExecution prop', () => {
@@ -1006,10 +1161,7 @@ describe('VirtualSchema.vue', () => {
 				},
 			};
 
-			useWorkflowsStore().pinData({
-				node: mockNode1,
-				data: [{ json: { actualField: 'actual executed data' } }],
-			});
+			pinData(mockNode1, [{ json: { actualField: 'actual executed data' } }]);
 
 			const { getAllByTestId } = renderComponent({
 				props: {
@@ -1057,11 +1209,7 @@ describe('VirtualSchema.vue', () => {
 
 	describe('execute event emission', () => {
 		it('should emit execute event when schema preview execute link is clicked', async () => {
-			// Set up schema preview mode
-			useWorkflowsStore().pinData({
-				node: mockNode1,
-				data: [],
-			});
+			pinData(mockNode2, []);
 
 			const posthogStore = usePostHog();
 			vi.spyOn(posthogStore, 'isVariantEnabled').mockReturnValue(true);
@@ -1079,31 +1227,74 @@ describe('VirtualSchema.vue', () => {
 
 			const { emitted, getByText } = renderComponent({
 				props: {
+					nodes: [{ name: mockNode2.name, indicies: [], depth: 1 }],
+				},
+			});
+
+			const executeLink = await waitFor(() => getByText('Execute the node'));
+			expect(executeLink).toBeInTheDocument();
+
+			fireEvent.click(executeLink);
+
+			await waitFor(() => {
+				expect(emitted()).toHaveProperty('execute');
+				expect(emitted().execute[0]).toEqual([mockNode2.name]);
+			});
+		});
+	});
+
+	describe('trigger node schema preview', () => {
+		it('should not call getSchemaPreview for trigger nodes', async () => {
+			const schemaPreviewStore = useSchemaPreviewStore();
+			const getSchemaPreviewSpy = vi.spyOn(schemaPreviewStore, 'getSchemaPreview');
+
+			const { getAllByText } = renderComponent({
+				props: {
 					nodes: [{ name: mockNode1.name, indicies: [], depth: 1 }],
 				},
 			});
 
-			// Wait for the preview execute link to appear
-			const executeLink = await waitFor(() => getByText('Execute the node'));
-			expect(executeLink).toBeInTheDocument();
-
-			// Click the execute link
-			fireEvent.click(executeLink);
-
-			// Verify the execute event was emitted with the node name
 			await waitFor(() => {
-				expect(emitted()).toHaveProperty('execute');
-				expect(emitted().execute[0]).toEqual([mockNode1.name]);
+				expect(getAllByText('Execute previous nodes').length).toBe(1);
 			});
+
+			expect(getSchemaPreviewSpy).not.toHaveBeenCalled();
+		});
+
+		it('should call getSchemaPreview for non-trigger nodes without data', async () => {
+			const schemaPreviewStore = useSchemaPreviewStore();
+			const getSchemaPreviewSpy = vi
+				.spyOn(schemaPreviewStore, 'getSchemaPreview')
+				.mockResolvedValue(
+					createResultOk({
+						type: 'object',
+						properties: {
+							id: { type: 'string' },
+						},
+					}),
+				);
+
+			const { getAllByTestId } = renderComponent({
+				props: {
+					nodes: [{ name: mockNode2.name, indicies: [], depth: 1 }],
+				},
+			});
+
+			await waitFor(() => {
+				expect(getAllByTestId('run-data-schema-header')).toHaveLength(2);
+			});
+
+			expect(getSchemaPreviewSpy).toHaveBeenCalledWith(
+				expect.objectContaining({
+					nodeType: SET_NODE_TYPE,
+				}),
+			);
 		});
 	});
 
 	describe('empty data detection with preview', () => {
 		it('should detect single empty object as empty data', async () => {
-			useWorkflowsStore().pinData({
-				node: mockNode1,
-				data: [{ json: {} }],
-			});
+			pinData(mockNode1, [{ json: {} }]);
 
 			const { getAllByText } = renderComponent({
 				props: {
@@ -1120,10 +1311,7 @@ describe('VirtualSchema.vue', () => {
 		});
 
 		it('should show pinData when available even with preview execution', async () => {
-			useWorkflowsStore().pinData({
-				node: mockNode1,
-				data: [{ json: { pinnedField: 'pinned data' } }],
-			});
+			pinData(mockNode1, [{ json: { pinnedField: 'pinned data' } }]);
 
 			const previewExecutionData = {
 				id: 'preview-123',
@@ -1170,6 +1358,112 @@ describe('VirtualSchema.vue', () => {
 			const allItems = queryAllByTestId('run-data-schema-item');
 			const hasPreviewData = allItems.some((item) => item.textContent?.includes('Preview Data'));
 			expect(hasPreviewData).toBe(false);
+		});
+	});
+
+	describe('merge node callout', () => {
+		it('should show callout when viewing Merge node output with more than 1 item', async () => {
+			const testData = [{ field1: 'value1', field2: 'value2' }, { field1: 'value3' }];
+			expect(testData.length).toBeGreaterThan(1);
+
+			const { getByText } = renderComponent({
+				props: {
+					node: mergeNode,
+					paneType: 'output',
+					data: testData,
+				},
+			});
+
+			await waitFor(() => {
+				expect(
+					getByText(
+						'This schema shows fields from multiple items. Some fields may be absent in individual items.',
+					),
+				).toBeInTheDocument();
+			});
+		});
+
+		it.each([
+			{ itemCount: 0, data: [] },
+			{ itemCount: 1, data: [{ field1: 'value1' }] },
+		])(
+			'should not show callout when Merge node output has $itemCount item(s)',
+			async ({ data }) => {
+				const { queryByText } = renderComponent({
+					props: {
+						node: mergeNode,
+						paneType: 'output',
+						data,
+					},
+				});
+
+				await waitFor(() => {
+					expect(
+						queryByText(
+							'This schema shows fields from multiple items. Some fields may be absent in individual items.',
+						),
+					).toBe(null);
+				});
+			},
+		);
+
+		it('should not show callout when viewing non-Merge node', async () => {
+			mockNodeOutputData(mockNode1.name, [{ json: { field1: 'value1' } }]);
+
+			const { queryByText } = renderComponent({
+				props: {
+					paneType: 'input',
+					nodes: [{ name: mockNode1.name, indicies: [], depth: 1 }],
+				},
+			});
+
+			await waitFor(() => {
+				expect(
+					queryByText(
+						'This schema shows fields from multiple items. Some fields may be absent in individual items.',
+					),
+				).toBe(null);
+			});
+		});
+
+		it('should show dismiss button on callout in output panel', async () => {
+			const { getByTestId } = renderComponent({
+				props: {
+					node: mergeNode,
+					paneType: 'output',
+					data: [{ field1: 'value1', field2: 'value2' }, { field1: 'value3' }],
+				},
+			});
+
+			await waitFor(() => {
+				expect(getByTestId('callout-dismiss-icon')).toBeInTheDocument();
+			});
+		});
+
+		it('should hide callout when dismissed', async () => {
+			const dismissMock = vi.fn();
+			vi.spyOn(calloutHelpers, 'useCalloutHelpers').mockReturnValue({
+				isCalloutDismissed: vi.fn((id: string) => id === 'Merge-mergeNotice'),
+				dismissCallout: dismissMock,
+				openSampleWorkflowTemplate: vi.fn(),
+				isRagStarterCalloutVisible: computed(() => false),
+			});
+
+			const { queryByText } = renderComponent({
+				props: {
+					node: mergeNode,
+					paneType: 'output',
+					data: [{ field1: 'value1', field2: 'value2' }, { field1: 'value3' }],
+				},
+			});
+
+			await waitFor(() => {
+				expect(
+					queryByText(
+						'This schema shows fields from multiple items. Some fields may be absent in individual items.',
+					),
+				).toBe(null);
+			});
 		});
 	});
 });

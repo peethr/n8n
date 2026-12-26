@@ -2,8 +2,8 @@
 import { computed } from 'vue';
 import BaseBanner from './BaseBanner.vue';
 import { i18n as locale } from '@n8n/i18n';
-import { hasPermission } from '@/utils/rbac/permissions';
-import { useBannersStore } from '@/stores/banners.store';
+import { useBannersStore } from '@/features/shared/banners/banners.store';
+import { hasPermission } from '@/app/utils/rbac/permissions';
 
 const bannersStore = useBannersStore();
 
@@ -34,7 +34,7 @@ const hasOwnerPermission = computed(() => hasPermission(['instanceOwner']));
 .v1container {
 	a,
 	.link {
-		font-weight: var(--font-weight--bold);
+		font-weight: var(--font-weight--medium);
 		text-decoration: underline;
 	}
 }

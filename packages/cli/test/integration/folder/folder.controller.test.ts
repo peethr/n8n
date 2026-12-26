@@ -8,12 +8,20 @@ import {
 	linkUserToProject,
 	testDb,
 	mockInstance,
+	createActiveWorkflow,
 } from '@n8n/backend-test-utils';
 import type { Project, User } from '@n8n/db';
 import { FolderRepository, ProjectRepository, WorkflowRepository } from '@n8n/db';
 import { Container } from '@n8n/di';
 import type { ProjectRole } from '@n8n/permissions';
 import { PROJECT_EDITOR_ROLE_SLUG, PROJECT_VIEWER_ROLE_SLUG } from '@n8n/permissions';
+import { DateTime } from 'luxon';
+import { PROJECT_ROOT } from 'n8n-workflow';
+import { UnexpectedError } from '@n8n/errors';
+
+import { ActiveWorkflowManager } from '@/active-workflow-manager';
+import { FolderService } from '@/services/folder.service';
+import { OwnershipService } from '@/services/ownership.service';
 import {
 	createCredentials,
 	getCredentialSharings,
@@ -23,14 +31,11 @@ import {
 } from '@test-integration/db/credentials';
 import { createFolder } from '@test-integration/db/folders';
 import { createTag } from '@test-integration/db/tags';
-import { DateTime } from 'luxon';
-import { ApplicationError, PROJECT_ROOT } from 'n8n-workflow';
 
+import { createCustomRoleWithScopeSlugs } from '../shared/db/roles';
 import { createOwner, createMember, createUser, createAdmin } from '../shared/db/users';
 import type { SuperAgentTest } from '../shared/types';
 import * as utils from '../shared/utils/';
-
-import { ActiveWorkflowManager } from '@/active-workflow-manager';
 
 let owner: User;
 let member: User;
@@ -53,7 +58,16 @@ const activeWorkflowManager = mockInstance(ActiveWorkflowManager);
 beforeEach(async () => {
 	testServer.license.enable('feat:folders');
 
-	await testDb.truncate(['Folder', 'SharedWorkflow', 'TagEntity', 'Project', 'ProjectRelation']);
+	await testDb.truncate([
+		'Folder',
+		'SharedWorkflow',
+		'TagEntity',
+		'Project',
+		'ProjectRelation',
+		'WorkflowEntity',
+		'WorkflowHistory',
+		'WorkflowPublishHistory',
+	]);
 
 	projectRepository = Container.get(ProjectRepository);
 	folderRepository = Container.get(FolderRepository);
@@ -388,7 +402,6 @@ describe('GET /projects/:projectId/folders/:folderId/credentials', () => {
 				{
 					name: 'Test Workflow',
 					parentFolder: folder,
-					active: false,
 					nodes: [
 						{
 							parameters: {},
@@ -480,7 +493,6 @@ describe('GET /projects/:projectId/folders/:folderId/credentials', () => {
 				{
 					name: 'Test Workflow',
 					parentFolder: folder,
-					active: false,
 					nodes: [
 						{
 							parameters: {},
@@ -498,7 +510,7 @@ describe('GET /projects/:projectId/folders/:folderId/credentials', () => {
 						},
 					],
 				},
-				owner,
+				project,
 			);
 		}
 
@@ -1093,8 +1105,8 @@ describe('DELETE /projects/:projectId/folders/:folderId', () => {
 		});
 
 		// Create workflows in the folders
-		const workflow1 = await createWorkflow({ parentFolder: rootFolder, active: false }, owner);
-		const workflow2 = await createWorkflow({ parentFolder: childFolder, active: true }, owner);
+		const workflow1 = await createWorkflow({ parentFolder: rootFolder }, owner);
+		const workflow2 = await createActiveWorkflow({ parentFolder: childFolder }, owner);
 
 		await authOwnerAgent.delete(`/projects/${project.id}/folders/${rootFolder.id}`);
 
@@ -1115,6 +1127,7 @@ describe('DELETE /projects/:projectId/folders/:folderId', () => {
 		expect(workflow1InDb?.isArchived).toBe(true);
 		expect(workflow1InDb?.parentFolder).toBe(null);
 		expect(workflow1InDb?.active).toBe(false);
+		expect(workflow1InDb?.activeVersionId).toBeNull();
 
 		const workflow2InDb = await workflowRepository.findOne({
 			where: { id: workflow2.id },
@@ -1124,6 +1137,7 @@ describe('DELETE /projects/:projectId/folders/:folderId', () => {
 		expect(workflow2InDb?.isArchived).toBe(true);
 		expect(workflow2InDb?.parentFolder).toBe(null);
 		expect(workflow2InDb?.active).toBe(false);
+		expect(workflow2InDb?.activeVersionId).toBeNull();
 	});
 
 	test('should transfer folder contents when transferToFolderId is specified', async () => {
@@ -1176,6 +1190,43 @@ describe('DELETE /projects/:projectId/folders/:folderId', () => {
 		});
 		expect(workflow2InDb).toBeDefined();
 		expect(workflow2InDb?.parentFolder?.id).toBe(childFolder.id);
+	});
+
+	test('rolls back workflow and child folder relocation when folder removal fails', async () => {
+		const project = await createTeamProject('test', owner);
+		const source = await createFolder(project);
+		const target = await createFolder(project);
+		const child = await createFolder(project, { parentFolder: source });
+		const workflow = await createWorkflow({ parentFolder: source }, owner);
+		const relocate = folderRepository.relocateChildrenAndDelete.bind(folderRepository);
+		const removal = vi
+			.spyOn(folderRepository, 'relocateChildrenAndDelete')
+			.mockImplementationOnce(async (...args) => {
+				await relocate(...args);
+
+				throw new Error('Folder removal failed');
+			});
+
+		try {
+			await expect(
+				Container.get(FolderService).deleteFolder(owner, source.id, project.id, {
+					transferToFolderId: target.id,
+				}),
+			).rejects.toThrow('Folder removal failed');
+
+			expect(await folderRepository.existsBy({ id: source.id })).toBe(true);
+			expect(await folderRepository.findOneByOrFail({ id: child.id })).toMatchObject({
+				parentFolderId: source.id,
+			});
+			expect(
+				await workflowRepository.findOneOrFail({
+					where: { id: workflow.id },
+					relations: ['parentFolder'],
+				}),
+			).toMatchObject({ parentFolder: { id: source.id }, isArchived: false });
+		} finally {
+			removal.mockRestore();
+		}
 	});
 
 	test('should not transfer folder contents when transfer folder does not exist', async () => {
@@ -1823,7 +1874,7 @@ describe('PUT /projects/:projectId/folders/:folderId/transfer', () => {
 
 		const sourceFolder1 = await createFolder(sourceProject, { name: 'Source Folder 1' });
 
-		await createWorkflow({ active: true, parentFolder: sourceFolder1 }, destinationProject);
+		await createActiveWorkflow({ parentFolder: sourceFolder1 }, destinationProject);
 
 		await testServer
 			.authAgentFor(member)
@@ -1856,13 +1907,85 @@ describe('PUT /projects/:projectId/folders/:folderId/transfer', () => {
 
 		const sourceFolder1 = await createFolder(sourceProject, { name: 'Source Folder 1' });
 
-		await createWorkflow({ active: true }, destinationProject);
+		await createActiveWorkflow({}, destinationProject);
 
 		await testServer
 			.authAgentFor(member)
 			.put(`/projects/${sourceProject.id}/folders/${sourceFolder1.id}/transfer`)
 			.send({ destinationProjectId: destinationProject.id, destinationParentFolderId: '0' })
 			.expect(404);
+	});
+
+	test('a role with folder:move but without workflow:move cannot transfer the workflows of a folder', async () => {
+		const sourceProject = await createTeamProject('source project', owner);
+		const role = await createCustomRoleWithScopeSlugs(
+			['folder:read', 'folder:list', 'folder:move'],
+			{
+				roleType: 'project',
+			},
+		);
+		await linkUserToProject(member, sourceProject, role.slug);
+
+		const sourceFolder = await createFolder(sourceProject, { name: 'Source Folder' });
+		// The only workflow sits in a subfolder, so the check must cover the whole folder tree.
+		const childFolder = await createFolder(sourceProject, {
+			name: 'Child Folder',
+			parentFolder: sourceFolder,
+		});
+		const workflow = await createWorkflow({ parentFolder: childFolder }, sourceProject);
+
+		await testServer
+			.authAgentFor(member)
+			.get(`/projects/${sourceProject.id}/folders/${sourceFolder.id}/transfer-preview`)
+			.query({ destinationProjectId: memberProject.id })
+			.expect(403);
+
+		await testServer
+			.authAgentFor(member)
+			.put(`/projects/${sourceProject.id}/folders/${sourceFolder.id}/transfer`)
+			.send({ destinationProjectId: memberProject.id, destinationParentFolderId: '0' })
+			.expect(403);
+
+		const workflowSharing = await getWorkflowSharing(workflow);
+		expect(workflowSharing).toHaveLength(1);
+		expect(workflowSharing[0]).toMatchObject({
+			projectId: sourceProject.id,
+			role: 'workflow:owner',
+		});
+		const folder = await folderRepository.findOneOrFail({
+			where: { id: sourceFolder.id },
+			relations: ['homeProject'],
+		});
+		expect(folder.homeProject.id).toBe(sourceProject.id);
+	});
+
+	test('a role without folder:create in the destination project cannot transfer a folder into it', async () => {
+		const sourceFolder = await createFolder(memberProject, { name: 'Source Folder' });
+		await createWorkflow({ parentFolder: sourceFolder }, memberProject);
+
+		const destinationProject = await createTeamProject('destination project', owner);
+		const role = await createCustomRoleWithScopeSlugs(['workflow:create'], {
+			roleType: 'project',
+		});
+		await linkUserToProject(member, destinationProject, role.slug);
+
+		await testServer
+			.authAgentFor(member)
+			.get(`/projects/${memberProject.id}/folders/${sourceFolder.id}/transfer-preview`)
+			.query({ destinationProjectId: destinationProject.id })
+			.expect(404);
+
+		await testServer
+			.authAgentFor(member)
+			.put(`/projects/${memberProject.id}/folders/${sourceFolder.id}/transfer`)
+			.send({ destinationProjectId: destinationProject.id, destinationParentFolderId: '0' })
+			.expect(404);
+
+		const folder = await folderRepository.findOneOrFail({
+			where: { id: sourceFolder.id },
+			relations: ['homeProject'],
+		});
+		expect(folder.homeProject.id).toBe(memberProject.id);
 	});
 
 	test.each<ProjectRole>([PROJECT_EDITOR_ROLE_SLUG, PROJECT_VIEWER_ROLE_SLUG])(
@@ -1984,7 +2107,7 @@ describe('PUT /projects/:projectId/folders/:folderId/transfer', () => {
 				.expect(200);
 
 			// ASSERT
-			expect(response.body).toEqual({});
+			expect(response.body).toEqual({ data: { unpublishedWorkflows: [] } });
 
 			const allSharings = await getWorkflowSharing(workflow);
 			expect(allSharings).toHaveLength(1);
@@ -2585,7 +2708,7 @@ describe('PUT /projects/:projectId/folders/:folderId/transfer', () => {
 		);
 	});
 
-	test('returns a 500 if the workflow cannot be activated due to an unknown error', async () => {
+	test('moves the folder and reports a workflow whose republish fails for an unknown reason', async () => {
 		//
 		// ARRANGE
 		//
@@ -2599,21 +2722,100 @@ describe('PUT /projects/:projectId/folders/:folderId/transfer', () => {
 			parentFolder: sourceFolder1,
 		});
 
-		await createWorkflow({ active: true, parentFolder: sourceFolder1 }, sourceProject);
-		await createWorkflow({ parentFolder: sourceFolder2 }, sourceProject);
+		const activeWorkflow = await createActiveWorkflow(
+			{ parentFolder: sourceFolder1 },
+			sourceProject,
+		);
+		const republishedWorkflow = await createActiveWorkflow(
+			{ parentFolder: sourceFolder2 },
+			sourceProject,
+		);
+		const inactiveWorkflow = await createWorkflow({ parentFolder: sourceFolder2 }, sourceProject);
 
-		activeWorkflowManager.add.mockRejectedValue(new ApplicationError('Oh no!'));
+		activeWorkflowManager.add.mockImplementation(async (workflowId) => {
+			if (workflowId === activeWorkflow.id) throw new UnexpectedError('Oh no!');
+			return { webhooks: true, triggersAndPollers: true };
+		});
 
 		//
-		// ACT & ASSERT
+		// ACT
 		//
-		await testServer
+		const response = await testServer
 			.authAgentFor(member)
 			.put(`/projects/${sourceProject.id}/folders/${sourceFolder1.id}/transfer`)
 			.send({
 				destinationProjectId: destinationProject.id,
 				destinationParentFolderId: '0',
 			})
-			.expect(500);
+			.expect(200);
+
+		//
+		// ASSERT
+		//
+		expect(response.body.data).toEqual({
+			unpublishedWorkflows: [
+				{
+					id: activeWorkflow.id,
+					name: activeWorkflow.name,
+					error: { name: 'UnexpectedError', message: 'Oh no!' },
+				},
+			],
+		});
+		const workflowInDb = await workflowRepository.findOneByOrFail({ id: activeWorkflow.id });
+		expect(workflowInDb.activeVersionId).toBeNull();
+
+		// One failure must not stop the loop before the other workflows.
+		expect(activeWorkflowManager.add).toHaveBeenCalledWith(
+			republishedWorkflow.id,
+			'update',
+			undefined,
+			expect.anything(),
+		);
+		const republishedInDb = await workflowRepository.findOneByOrFail({
+			id: republishedWorkflow.id,
+		});
+		expect(republishedInDb.activeVersionId).not.toBeNull();
+
+		const [inactiveSharing] = await getWorkflowSharing(inactiveWorkflow);
+		expect(inactiveSharing.projectId).toBe(destinationProject.id);
+	});
+
+	test('should update workflow project cache entries when transferring folder', async () => {
+		// ARRANGE
+		const sourceProject = await createTeamProject('source project', member);
+		const destinationProject = await createTeamProject('destination project', member);
+
+		const sourceFolder = await createFolder(sourceProject, { name: 'Source Folder' });
+		const nestedFolder = await createFolder(sourceProject, {
+			name: 'Nested Folder',
+			parentFolder: sourceFolder,
+		});
+
+		const workflow1 = await createWorkflow({ parentFolder: sourceFolder }, sourceProject);
+		const workflow2 = await createWorkflow({ parentFolder: nestedFolder }, sourceProject);
+
+		const ownershipService = Container.get(OwnershipService);
+
+		// Populate the cache with source project by calling getWorkflowProjectCached
+		const cachedProject1Before = await ownershipService.getWorkflowProjectCached(workflow1.id);
+		const cachedProject2Before = await ownershipService.getWorkflowProjectCached(workflow2.id);
+		expect(cachedProject1Before.id).toBe(sourceProject.id);
+		expect(cachedProject2Before.id).toBe(sourceProject.id);
+
+		// ACT
+		await testServer
+			.authAgentFor(member)
+			.put(`/projects/${sourceProject.id}/folders/${sourceFolder.id}/transfer`)
+			.send({
+				destinationProjectId: destinationProject.id,
+				destinationParentFolderId: '0',
+			})
+			.expect(200);
+
+		// ASSERT - cache should now return destination project
+		const cachedProject1After = await ownershipService.getWorkflowProjectCached(workflow1.id);
+		const cachedProject2After = await ownershipService.getWorkflowProjectCached(workflow2.id);
+		expect(cachedProject1After.id).toBe(destinationProject.id);
+		expect(cachedProject2After.id).toBe(destinationProject.id);
 	});
 });

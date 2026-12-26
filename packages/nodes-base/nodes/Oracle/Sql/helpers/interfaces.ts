@@ -17,6 +17,7 @@ export type QueryWithValues = {
 	values?: QueryValue; // For execute
 	executeManyValues?: QueryValue[]; // for executeMany
 	outputColumns?: string[]; // RETURNING INTO columns in sql string
+	startAfterTextColumn?: string; // Start After pages by this text column, which needs a binary session sort
 };
 
 export type WhereClause = { column: string; condition: string; value: any };
@@ -30,6 +31,8 @@ export type ColumnInfo = {
 	isGenerated?: 'ALWAYS' | 'NEVER';
 	identityGeneration?: 'ALWAYS' | 'NEVER';
 	maxSize: number;
+	precision?: number | null;
+	scale?: number | null;
 };
 
 export type QueriesRunner = (
@@ -58,6 +61,7 @@ export type OracleDBNodeOptions = {
 	keepInStmtCache?: boolean;
 	maxRows?: number;
 	prefetchRows?: number;
+	stringOutBindMaxSize?: number;
 
 	// n8n options
 	largeNumbersOutputAsString?: boolean; // bigInt
@@ -79,6 +83,7 @@ export type OracleDBNodeCredentials = {
 	poolMin: number;
 	poolMax: number;
 	poolIncrement: number;
+	privilege?: number;
 	sslServerCertDN?: string;
 	sslServerDNMatch?: boolean;
 	sslAllowWeakDNMatch?: boolean;
@@ -92,6 +97,10 @@ export type ColumnDefinition = {
 	type: string;
 	nullable: boolean;
 	maxSize: number;
+	/** Total digits of a NUMBER column. Empty when the column declares none. */
+	precision?: number | null;
+	/** Digits after the decimal point of a NUMBER column. Empty when the column declares none. */
+	scale?: number | null;
 };
 
 export type ColumnMap = {
@@ -122,3 +131,18 @@ export type ExecuteOpBindParam =
 				values: number[];
 			};
 	  });
+
+// Definition of row returned for column information.
+export interface TableColumnRow {
+	COLUMN_NAME: string;
+	DATA_TYPE: string;
+	DATA_LENGTH: number;
+	DATA_PRECISION?: number | null;
+	DATA_SCALE?: number | null;
+	CHAR_LENGTH: number;
+	DEFAULT_LENGTH: number | null;
+	NULLABLE: 'Y' | 'N';
+	IDENTITY_COLUMN?: 'YES' | 'NO'; // only present in 12c+
+	HAS_DEFAULT: 'YES' | 'NO';
+	CONSTRAINT_TYPES?: string | null;
+}

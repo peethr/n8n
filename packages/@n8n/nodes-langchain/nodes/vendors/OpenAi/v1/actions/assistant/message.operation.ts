@@ -1,8 +1,8 @@
 import type { BaseMessage } from '@langchain/core/messages';
-import { AgentExecutor } from 'langchain/agents';
-import type { OpenAIToolType } from 'langchain/dist/experimental/openai_assistant/schema';
-import { OpenAIAssistantRunnable } from 'langchain/experimental/openai_assistant';
-import type { BufferWindowMemory } from 'langchain/memory';
+import { AgentExecutor } from '@langchain/classic/agents';
+import type { OpenAIToolType } from '@langchain/classic/dist/experimental/openai_assistant/schema';
+import { OpenAIAssistantRunnable } from '@langchain/classic/experimental/openai_assistant';
+import type { BufferWindowMemory } from '@langchain/classic/memory';
 import omit from 'lodash/omit';
 import type {
 	IDataObject,
@@ -10,26 +10,37 @@ import type {
 	INodeExecutionData,
 	INodeProperties,
 } from 'n8n-workflow';
-import {
-	ApplicationError,
-	NodeConnectionTypes,
-	NodeOperationError,
-	updateDisplayOptions,
-} from 'n8n-workflow';
+import { NodeConnectionTypes, NodeOperationError, updateDisplayOptions } from 'n8n-workflow';
+import { BaseError, OperationalError } from '@n8n/errors';
 import { OpenAI as OpenAIClient } from 'openai';
 
-import { promptTypeOptions } from '@utils/descriptions';
-import { getConnectedTools } from '@utils/helpers';
+import { createRunCancellation } from '@utils/agent-execution/createRunCancellation';
+import { promptTypeOptionsDeprecated } from '@utils/descriptions';
+import {
+	getConnectedTools,
+	getPromptInputByType,
+	mergeCustomHeaders,
+	getRequiredApiKey,
+} from '@utils/helpers';
+import {
+	bearerAuthHeaders,
+	getOpenAiClientIdentity,
+	organizationHeaders,
+	withoutHostEnvHeaders,
+} from '@utils/host-env-guard';
 import { getTracingConfig } from '@utils/tracing';
 
+import { assertOpenAiCredentialAllowsUrl } from '../../../helpers/credentials';
 import { formatToOpenAIAssistantTool, getChatMessages } from '../../../helpers/utils';
 import { assistantRLC } from '../descriptions';
-import { getProxyAgent } from '@utils/httpProxyAgent';
+import { getProxyAgent, aiClientFetch } from '@n8n/ai-utilities';
+import { Container } from '@n8n/di';
+import { AiConfig } from '@n8n/config';
 
 const properties: INodeProperties[] = [
 	assistantRLC,
 	{
-		...promptTypeOptions,
+		...promptTypeOptionsDeprecated,
 		name: 'prompt',
 	},
 	{
@@ -162,21 +173,12 @@ export async function execute(this: IExecuteFunctions, i: number): Promise<INode
 	const credentials = await this.getCredentials('openAiApi');
 	const nodeVersion = this.getNode().typeVersion;
 
-	const prompt = this.getNodeParameter('prompt', i) as string;
-
-	let input;
-	if (prompt === 'auto') {
-		input = this.evaluateExpression('{{ $json["chatInput"] }}', i) as string;
-	} else {
-		input = this.getNodeParameter('text', i) as string;
-	}
-
-	if (input === undefined) {
-		throw new NodeOperationError(this.getNode(), 'No prompt specified', {
-			description:
-				"Expected to find the prompt in an input field called 'chatInput' (this is what the chat trigger node outputs). To use something else, change the 'Prompt' parameter",
-		});
-	}
+	const input = getPromptInputByType({
+		ctx: this,
+		i,
+		inputKey: 'text',
+		promptTypeKey: 'prompt',
+	});
 
 	const assistantId = this.getNodeParameter('assistantId', i, '', { extractValue: true }) as string;
 
@@ -187,16 +189,37 @@ export async function execute(this: IExecuteFunctions, i: number): Promise<INode
 		preserveOriginalTools?: boolean;
 	};
 
-	const baseURL = (options.baseURL ?? credentials.url) as string;
+	if (options.baseURL) {
+		assertOpenAiCredentialAllowsUrl(this.getNode(), credentials, options.baseURL);
+	}
+
+	const baseURL = (options.baseURL || credentials.url || 'https://api.openai.com/v1') as string;
+	const { openAiDefaultHeaders } = Container.get(AiConfig);
+	const defaultHeaders = mergeCustomHeaders(credentials, openAiDefaultHeaders ?? {});
+	const timeout = options.timeout;
 
 	const client = new OpenAIClient({
-		apiKey: credentials.apiKey as string,
+		apiKey: getRequiredApiKey(this.getNode(), credentials.apiKey),
 		maxRetries: options.maxRetries ?? 2,
-		timeout: options.timeout ?? 10000,
+		timeout: timeout ?? 10000,
 		baseURL,
+		...getOpenAiClientIdentity(credentials.organizationId),
+		fetch: withoutHostEnvHeaders(aiClientFetch, {
+			...bearerAuthHeaders(credentials.apiKey),
+			...organizationHeaders(credentials.organizationId),
+			...defaultHeaders,
+		}),
 		fetchOptions: {
-			dispatcher: getProxyAgent(baseURL),
+			dispatcher: getProxyAgent(
+				baseURL,
+				{
+					headersTimeout: timeout,
+					bodyTimeout: timeout,
+				},
+				this.helpers.getSecureEgressFilter(),
+			),
 		},
+		defaultHeaders,
 	});
 
 	const agent = new OpenAIAssistantRunnable({ assistantId, client, asAgent: true });
@@ -248,9 +271,10 @@ export async function execute(this: IExecuteFunctions, i: number): Promise<INode
 			? (this.getNodeParameter('threadId', i) as string)
 			: undefined;
 
+	const runCancellation = createRunCancellation(this.getExecutionCancelSignal());
 	const chainValues: IDataObject = {
 		content: input,
-		signal: this.getExecutionCancelSignal(),
+		signal: runCancellation.signal,
 		timeout: options.timeout ?? 10000,
 	};
 	let thread: OpenAIClient.Beta.Threads.Thread;
@@ -280,7 +304,11 @@ export async function execute(this: IExecuteFunctions, i: number): Promise<INode
 
 	let filteredResponse: IDataObject = {};
 	try {
-		const response = await agentExecutor.withConfig(getTracingConfig(this)).invoke(chainValues);
+		const response = await runCancellation.abortOnFailure(
+			agentExecutor
+				.withConfig(getTracingConfig(this))
+				.invoke(chainValues, { signal: runCancellation.signal }),
+		);
 		if (memory) {
 			await memory.saveContext({ input }, { output: response.output });
 
@@ -304,7 +332,9 @@ export async function execute(this: IExecuteFunctions, i: number): Promise<INode
 		// Remove configuration properties and runId added by Langchain that are not relevant to the user
 		filteredResponse = omit(response, ['signal', 'timeout', 'content', 'runId']) as IDataObject;
 	} catch (error) {
-		if (!(error instanceof ApplicationError)) {
+		// An OperationalError (e.g. the response-size cap) must surface, not be
+		// swallowed into an empty success like the other BaseError cases.
+		if (!(error instanceof BaseError) || error instanceof OperationalError) {
 			throw new NodeOperationError(this.getNode(), error.message, { itemIndex: i });
 		}
 	}

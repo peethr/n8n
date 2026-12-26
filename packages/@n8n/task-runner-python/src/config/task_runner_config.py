@@ -10,17 +10,20 @@ from src.constants import (
     DEFAULT_TASK_TIMEOUT,
     DEFAULT_AUTO_SHUTDOWN_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT,
+    ENV_ALLOW_TRANSITIVE_IMPORTS,
     ENV_BLOCK_RUNNER_ENV_ACCESS,
     ENV_BUILTINS_DENY,
     ENV_EXTERNAL_ALLOW,
     ENV_GRANT_TOKEN,
     ENV_MAX_CONCURRENCY,
     ENV_MAX_PAYLOAD_SIZE,
+    ENV_RUNNER_ID,
     ENV_STDLIB_ALLOW,
     ENV_TASK_BROKER_URI,
     ENV_TASK_TIMEOUT,
     ENV_AUTO_SHUTDOWN_TIMEOUT,
     ENV_GRACEFUL_SHUTDOWN_TIMEOUT,
+    PIPE_MSG_MAX_SIZE,
 )
 
 
@@ -46,6 +49,10 @@ def parse_allowlist(allowlist_str: str, list_name: str) -> set[str]:
 @dataclass
 class TaskRunnerConfig:
     grant_token: str
+    # Empty to self-assign an ID, the default in `external` mode where no one else
+    # knows this runner beforehand. Must be unique per runner when set: the broker keys
+    # connections by runner ID, so two runners sharing one keep evicting each other.
+    runner_id: str
     task_broker_uri: str
     max_concurrency: int
     max_payload_size: int
@@ -56,6 +63,7 @@ class TaskRunnerConfig:
     external_allow: set[str]
     builtins_deny: set[str]
     env_deny: bool
+    allow_transitive_imports: bool
 
     @property
     def is_auto_shutdown_enabled(self) -> bool:
@@ -91,13 +99,18 @@ class TaskRunnerConfig:
                 f"Graceful shutdown timeout must be positive, got {graceful_shutdown_timeout}"
             )
 
+        max_payload_size = read_int_env(ENV_MAX_PAYLOAD_SIZE, DEFAULT_MAX_PAYLOAD_SIZE)
+        if max_payload_size > PIPE_MSG_MAX_SIZE:
+            raise ConfigurationError(
+                f"Max payload size of {max_payload_size} bytes exceeds pipe message limit of {PIPE_MSG_MAX_SIZE} bytes. Reduce {ENV_MAX_PAYLOAD_SIZE}."
+            )
+
         return cls(
             grant_token=grant_token,
+            runner_id=read_str_env(ENV_RUNNER_ID, ""),
             task_broker_uri=read_str_env(ENV_TASK_BROKER_URI, DEFAULT_TASK_BROKER_URI),
             max_concurrency=read_int_env(ENV_MAX_CONCURRENCY, DEFAULT_MAX_CONCURRENCY),
-            max_payload_size=read_int_env(
-                ENV_MAX_PAYLOAD_SIZE, DEFAULT_MAX_PAYLOAD_SIZE
-            ),
+            max_payload_size=max_payload_size,
             task_timeout=task_timeout,
             auto_shutdown_timeout=auto_shutdown_timeout,
             graceful_shutdown_timeout=graceful_shutdown_timeout,
@@ -114,4 +127,5 @@ class TaskRunnerConfig:
                 ).split(",")
             ),
             env_deny=read_bool_env(ENV_BLOCK_RUNNER_ENV_ACCESS, True),
+            allow_transitive_imports=read_bool_env(ENV_ALLOW_TRANSITIVE_IMPORTS, False),
         )

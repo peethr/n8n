@@ -3,37 +3,59 @@ import {
 	createCanvasProvide,
 } from '@/features/workflows/canvas/__tests__/utils';
 import { createComponentRenderer } from '@/__tests__/render';
-import { TEMPLATES_URLS } from '@/constants';
-import { useSettingsStore } from '@/stores/settings.store';
-import { TemplateClickSource } from '@/utils/experiments';
+import { TEMPLATES_URLS } from '@/app/constants';
+import { VIEWS } from '@n8n/frontend-constants/views';
+import { useSettingsStore } from '@n8n/stores/settings.store';
+import { useTemplatesStore } from '@/features/workflows/templates/templates.store';
+import { TemplateClickSource, trackTemplatesClick } from '@/experiments/utils';
 import { createTestingPinia } from '@pinia/testing';
 import userEvent from '@testing-library/user-event';
 import { setActivePinia } from 'pinia';
+import * as vueRouter from 'vue-router';
 import CanvasNodeAddNodes from './CanvasNodeAddNodes.vue';
 
-vi.mock('@/stores/posthog.store', () => ({
+vi.mock('vue-router', () => {
+	const push = vi.fn();
+	const resolve = vi.fn().mockReturnValue({ href: '' });
+	return {
+		useRouter: () => ({
+			push,
+			resolve,
+		}),
+		useRoute: () => ({
+			params: {},
+			location: {},
+		}),
+		RouterLink: vi.fn(),
+	};
+});
+
+vi.mock('@/app/stores/posthog.store', () => ({
 	usePostHog: vi.fn(() => ({
 		getVariant: vi.fn(() => 'variant'),
 	})),
 }));
 
-vi.mock('@/utils/experiments', async (importOriginal) => {
+vi.mock('@/experiments/utils', async (importOriginal) => {
 	const actual = await importOriginal<object>();
 
 	return {
 		...actual,
 		isExtraTemplateLinksExperimentEnabled: vi.fn(() => true),
+		trackTemplatesClick: vi.fn(),
 	};
 });
 
 const mockTrack = vi.fn();
-vi.mock('@/composables/useTelemetry', () => ({
+vi.mock('@n8n/composables/useTelemetry', () => ({
 	useTelemetry: vi.fn(() => ({
 		track: mockTrack,
 	})),
 }));
 
 let settingsStore: ReturnType<typeof useSettingsStore>;
+let templatesStore: ReturnType<typeof useTemplatesStore>;
+let router: ReturnType<typeof vueRouter.useRouter>;
 
 const renderComponent = createComponentRenderer(CanvasNodeAddNodes, {
 	global: {
@@ -48,7 +70,11 @@ describe('CanvasNodeAddNodes', () => {
 		const pinia = createTestingPinia();
 		setActivePinia(pinia);
 
+		router = vueRouter.useRouter();
 		settingsStore = useSettingsStore();
+		templatesStore = useTemplatesStore();
+
+		window.open = vi.fn();
 	});
 
 	afterEach(() => {
@@ -105,12 +131,50 @@ describe('CanvasNodeAddNodes', () => {
 			const link = getByTestId('canvas-template-link');
 			await userEvent.click(link);
 
-			expect(mockTrack).toHaveBeenCalledWith(
-				'User clicked on templates',
-				expect.objectContaining({
-					source: TemplateClickSource.emptyWorkflowLink,
-				}),
-			);
+			expect(trackTemplatesClick).toHaveBeenCalledWith(TemplateClickSource.emptyWorkflowLink);
+		});
+
+		it('should navigate to templates view when custom host is configured', async () => {
+			settingsStore.settings.templates = { enabled: true, host: 'https://custom.com' };
+			Object.defineProperty(templatesStore, 'hasCustomTemplatesHost', {
+				get: vi.fn(() => true),
+			});
+
+			const { getByTestId } = renderComponent({
+				global: {
+					provide: {
+						...createCanvasNodeProvide(),
+					},
+				},
+			});
+
+			const link = getByTestId('canvas-template-link');
+			await userEvent.click(link);
+
+			expect(router.push).toHaveBeenCalledWith({ name: VIEWS.TEMPLATES });
+		});
+
+		it('should open window to template repository when no custom host and feature disabled', async () => {
+			settingsStore.settings.templates = { enabled: true, host: '' };
+			Object.defineProperty(templatesStore, 'hasCustomTemplatesHost', {
+				get: vi.fn(() => false),
+			});
+			Object.defineProperty(templatesStore, 'websiteTemplateRepositoryURL', {
+				get: vi.fn(() => 'https://n8n.io/workflows'),
+			});
+
+			const { getByTestId } = renderComponent({
+				global: {
+					provide: {
+						...createCanvasNodeProvide(),
+					},
+				},
+			});
+
+			const link = getByTestId('canvas-template-link');
+			await userEvent.click(link);
+
+			expect(window.open).toHaveBeenCalledWith('https://n8n.io/workflows', '_blank');
 		});
 	});
 });

@@ -1,10 +1,11 @@
 import * as communityNodesApi from '@n8n/rest-api-client/api/communityNodes';
+import type { InstalledPackageWithRestrictions } from '@n8n/rest-api-client/api/communityNodes';
 import { defineStore } from 'pinia';
 import { useRootStore } from '@n8n/stores/useRootStore';
 import type { PublicInstalledPackage } from 'n8n-workflow';
 import { STORES } from '@n8n/stores';
 import { computed, ref } from 'vue';
-import { isAuthenticated } from '@/utils/rbac/checks';
+import { isAuthenticated } from '@/app/utils/rbac/checks';
 import type { CommunityPackageMap } from './communityNodes.types';
 
 const LOADER_DELAY = 300;
@@ -59,16 +60,15 @@ export const useCommunityNodesStore = defineStore(STORES.COMMUNITY_NODES, () => 
 
 	const installPackage = async (
 		packageName: string,
-		verify?: boolean,
 		version?: string,
-	): Promise<void> => {
-		await communityNodesApi.installNewPackage(
+	): Promise<InstalledPackageWithRestrictions> => {
+		const installedPackage = await communityNodesApi.installNewPackage(
 			rootStore.restApiContext,
 			packageName,
-			verify,
 			version,
 		);
 		await fetchInstalledPackages();
+		return installedPackage;
 	};
 
 	const uninstallPackage = async (packageName: string): Promise<void> => {
@@ -85,17 +85,12 @@ export const useCommunityNodesStore = defineStore(STORES.COMMUNITY_NODES, () => 
 		installedPackages.value[newPackage.packageName] = newPackage;
 	};
 
-	const updatePackage = async (
-		packageName: string,
-		version?: string,
-		checksum?: string,
-	): Promise<void> => {
+	const updatePackage = async (packageName: string, version?: string): Promise<void> => {
 		const packageToUpdate = installedPackages.value[packageName];
 		const updatedPackage = await communityNodesApi.updatePackage(
 			rootStore.restApiContext,
 			packageToUpdate.packageName,
 			version,
-			checksum,
 		);
 		updatePackageObject(updatedPackage);
 	};

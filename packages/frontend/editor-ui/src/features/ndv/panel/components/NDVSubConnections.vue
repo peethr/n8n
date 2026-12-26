@@ -1,22 +1,21 @@
 <script setup lang="ts">
 import type { INodeUi } from '@/Interface';
-import { useNodeTypesStore } from '@/stores/nodeTypes.store';
-import { useWorkflowsStore } from '@/stores/workflows.store';
+import { useNodeTypesStore } from '@/app/stores/nodeTypes.store';
+import { injectWorkflowDocumentStore } from '@/app/stores/workflowDocument.store';
 import { computed, ref, watch } from 'vue';
 import { NodeHelpers } from 'n8n-workflow';
-import { useNodeHelpers } from '@/composables/useNodeHelpers';
-import NodeIcon from '@/components/NodeIcon.vue';
-import TitledList from '@/components/TitledList.vue';
+import { useNodeHelpers } from '@/app/composables/useNodeHelpers';
+import NodeIcon from '@/app/components/NodeIcon.vue';
+import TitledList from '@/app/components/TitledList.vue';
 import type {
 	NodeConnectionType,
 	INodeInputConfiguration,
 	INodeTypeDescription,
-	Workflow,
 } from 'n8n-workflow';
-import { useDebounce } from '@/composables/useDebounce';
+import { useDebounce } from '@n8n/composables/useDebounce';
 import { OnClickOutside } from '@vueuse/components';
 import { useI18n } from '@n8n/i18n';
-import { useNDVStore } from '@/features/ndv/shared/ndv.store';
+import { injectNDVStore } from '@/features/ndv/shared/ndv.store';
 
 import { N8nIconButton, N8nTooltip } from '@n8n/design-system';
 interface Props {
@@ -24,7 +23,7 @@ interface Props {
 }
 
 const props = defineProps<Props>();
-const workflowsStore = useWorkflowsStore();
+const workflowDocumentStore = injectWorkflowDocumentStore();
 const nodeTypesStore = useNodeTypesStore();
 const nodeHelpers = useNodeHelpers();
 const i18n = useI18n();
@@ -59,18 +58,25 @@ const nodeType = computed(() =>
 	nodeTypesStore.getNodeType(props.rootNode.type, props.rootNode.typeVersion),
 );
 
-const nodeData = computed(() => workflowsStore.getNodeByName(props.rootNode.name));
-const ndvStore = useNDVStore();
+const nodeData = computed(
+	() => workflowDocumentStore?.value?.getNodeByName(props.rootNode.name) ?? null,
+);
+const ndvStore = injectNDVStore();
 
-const workflowObject = computed(() => workflowsStore.workflowObject as Workflow);
+const workflowObjectAccessors = computed(() =>
+	workflowDocumentStore?.value
+		? workflowDocumentStore.value.getWorkflowObjectAccessorSnapshot()
+		: undefined,
+);
 
 const nodeInputIssues = computed(() => {
-	const issues = nodeHelpers.getNodeIssues(nodeType.value, props.rootNode, workflowObject.value, [
-		'typeUnknown',
-		'parameters',
-		'credentials',
-		'execution',
-	]);
+	const issues = workflowObjectAccessors.value
+		? nodeHelpers.getNodeIssues(nodeType.value, props.rootNode, workflowObjectAccessors.value, [
+				'typeUnknown',
+				'parameters',
+				'credentials',
+			])
+		: undefined;
 	return issues?.input ?? {};
 });
 
@@ -85,8 +91,9 @@ const connectedNodes = computed<Record<string, NodeConfig[]>>(() => {
 
 			// Get input-index-specific connections using the per-type index
 			const nodeConnections =
-				workflowObject.value.connectionsByDestinationNode[props.rootNode.name]?.[connection.type] ??
-				[];
+				workflowDocumentStore?.value?.connectionsByDestinationNode[props.rootNode.name]?.[
+					connection.type
+				] ?? [];
 			const inputConnections = nodeConnections[typeIndex] ?? [];
 			const nodeNames = inputConnections.map((conn) => conn.node);
 			const nodes = getINodesFromNames(nodeNames);
@@ -159,11 +166,13 @@ function expandConnectionGroup(connectionContext: ConnectionContext, isExpanded:
 function getINodesFromNames(names: string[]): NodeConfig[] {
 	return names
 		.map((name) => {
-			const node = workflowsStore.getNodeByName(name);
+			const node = workflowDocumentStore?.value?.getNodeByName(name) ?? null;
 			if (node) {
 				const matchedNodeType = nodeTypesStore.getNodeType(node.type);
 				if (matchedNodeType) {
-					const issues = nodeHelpers.getNodeIssues(matchedNodeType, node, workflowObject.value);
+					const issues = workflowObjectAccessors.value
+						? nodeHelpers.getNodeIssues(matchedNodeType, node, workflowObjectAccessors.value)
+						: null;
 					const stringifiedIssues = issues ? nodeHelpers.nodeIssuesToString(issues, node) : '';
 					return { node, nodeType: matchedNodeType, issues: stringifiedIssues };
 				}
@@ -189,9 +198,13 @@ function isNodeInputConfiguration(
 }
 
 function getPossibleSubInputConnections(): INodeInputConfiguration[] {
-	if (!nodeType.value || !props.rootNode) return [];
+	if (!nodeType.value || !props.rootNode || !workflowDocumentStore?.value) return [];
 
-	const inputs = NodeHelpers.getNodeInputs(workflowObject.value, props.rootNode, nodeType.value);
+	const inputs = NodeHelpers.getNodeInputs(
+		{ expression: workflowDocumentStore.value.getExpressionHandler() },
+		props.rootNode,
+		nodeType.value,
+	);
 
 	const nonMainInputs = inputs.filter((input): input is INodeInputConfiguration => {
 		if (!isNodeInputConfiguration(input)) return false;
@@ -242,7 +255,7 @@ function showNodeInputsIssues() {
 }
 
 watch(
-	[nodeData, ndvStore.activeNode],
+	[nodeData, () => ndvStore.value.activeNode],
 	debounce(
 		() =>
 			setTimeout(() => {
@@ -322,9 +335,9 @@ defineExpose({
 										</template>
 									</template>
 									<N8nIconButton
+										variant="outline"
 										size="medium"
 										icon="plus"
-										type="tertiary"
 										:data-test-id="`add-subnode-${getConnectionKey(connection, index)}`"
 									/>
 								</N8nTooltip>
@@ -405,30 +418,31 @@ defineExpose({
 	}
 }
 .container {
-	--node-size: 45px;
-	--plus-button-size: 30px;
-	--animation-duration: 150ms;
-	--collapsed-offset: 10px;
-	padding-top: calc(var(--node-size) + var(--spacing--3xs));
+	--node--size: 45px;
+	--plus-button--size: 30px;
+	--ndv--sub-connections--duration: 150ms;
+	--collapsed--offset: 10px;
+	padding-top: calc(var(--node--size) + var(--spacing--3xs));
 }
 .connections {
 	// Make sure container has matching height if there's no connections
 	// since the plus button is absolutely positioned
-	min-height: calc(var(--node-size) + var(--spacing--md));
+	min-height: calc(var(--node--size) + var(--spacing--md));
 	position: absolute;
-	bottom: calc((var(--node-size) / 2) * -1);
+	bottom: calc((var(--node--size) / 2) * -1);
 	left: 0;
 	right: 0;
 	user-select: none;
 	justify-content: space-between;
 	display: grid;
+	/* stylelint-disable-next-line @n8n/css-var-naming */
 	grid-template-columns: repeat(var(--possible-connections), 1fr);
 }
 .connectionType {
 	display: flex;
 	flex-direction: column;
 	align-items: center;
-	transition: all calc((var(--animation-duration) - 50ms)) ease;
+	transition: all calc((var(--ndv--sub-connections--duration) - 50ms)) ease;
 }
 .connectionLabel {
 	margin-bottom: var(--spacing--2xs);
@@ -448,7 +462,7 @@ defineExpose({
 	position: relative;
 }
 .plusButton {
-	transition: all var(--animation-duration) ease;
+	transition: all var(--ndv--sub-connections--duration) ease;
 	position: absolute;
 	top: var(--spacing--2xs);
 
@@ -463,7 +477,7 @@ defineExpose({
 	&:not(:last-child) {
 		z-index: 1;
 		right: 100%;
-		margin-right: calc((var(--plus-button-size) * -1) * 0.9);
+		margin-right: calc((var(--plus-button--size) * -1) * 0.9);
 		pointer-events: none;
 
 		.connectedNodesWrapperExpanded & {
@@ -476,7 +490,7 @@ defineExpose({
 }
 
 .connectedNodesMultiple {
-	transition: all var(--animation-duration) ease;
+	transition: all var(--ndv--sub-connections--duration) ease;
 }
 .connectedNodesWrapperExpanded {
 	z-index: 1;
@@ -495,7 +509,7 @@ defineExpose({
 	padding: var(--spacing--xs);
 	cursor: pointer;
 	pointer-events: all;
-	transition: all var(--animation-duration) ease;
+	transition: all var(--ndv--sub-connections--duration) ease;
 	position: relative;
 	display: flex;
 	justify-self: center;
@@ -504,18 +518,19 @@ defineExpose({
 .connectedNodes {
 	display: flex;
 	justify-content: center;
+	/* stylelint-disable-next-line @n8n/css-var-naming */
 	margin-right: calc(
-		(var(--nodes-length) - 1) * (-1 * (var(--node-size) - var(--collapsed-offset)))
+		(var(--nodes-length) - 1) * (-1 * (var(--node--size) - var(--collapsed--offset)))
 	);
 	.connectedNodesWrapperExpanded & {
 		margin-right: 0;
 		// Negative margin to offset the absolutely positioned plus button
 		// when the nodes are expanded to center the nodes
-		margin-right: calc((var(--spacing--2xs) + var(--plus-button-size)) * -1);
+		margin-right: calc((var(--spacing--2xs) + var(--plus-button--size)) * -1);
 	}
 }
 .nodeWrapper {
-	transition: all var(--animation-duration) ease;
+	transition: all var(--ndv--sub-connections--duration) ease;
 	transform-origin: center;
 	z-index: 1;
 	.connectedNodesWrapperExpanded &:not(:first-child) {
@@ -529,8 +544,9 @@ defineExpose({
 	}
 
 	&:not(:first-child) {
+		/* stylelint-disable-next-line @n8n/css-var-naming */
 		transform: translateX(
-			calc(var(--node-index) * (-1 * (var(--node-size) - var(--collapsed-offset))))
+			calc(var(--node-index) * (-1 * (var(--node--size) - var(--collapsed--offset))))
 		);
 	}
 

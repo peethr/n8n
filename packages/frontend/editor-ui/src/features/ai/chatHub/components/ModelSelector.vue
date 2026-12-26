@@ -1,303 +1,231 @@
 <script setup lang="ts">
-import { computed, ref, useTemplateRef, watch } from 'vue';
-import { N8nNavigationDropdown, N8nIcon, N8nButton, N8nText, N8nAvatar } from '@n8n/design-system';
-import { type ComponentProps } from 'vue-component-type-helpers';
-import { PROVIDER_CREDENTIAL_TYPE_MAP, chatHubProviderSchema } from '@n8n/api-types';
-import type { ChatHubProvider, ChatHubConversationModel, ChatHubLLMProvider } from '@n8n/api-types';
-import { providerDisplayNames } from '@/features/ai/chatHub/constants';
-import CredentialIcon from '@/features/credentials/components/CredentialIcon.vue';
-import { onClickOutside } from '@vueuse/core';
+import { computed, ref, useTemplateRef } from 'vue';
+import { N8nAiModelSelectorDropdown } from '@n8n/design-system';
+import { PROVIDER_CREDENTIAL_TYPE_MAP } from '@n8n/api-types';
+import type {
+	ChatHubProvider,
+	ChatHubLLMProvider,
+	ChatModelDto,
+	ChatHubConversationModel,
+	ChatModelsResponse,
+} from '@n8n/api-types';
+import {
+	CHAT_CREDENTIAL_SELECTOR_MODAL_KEY,
+	CHAT_MODEL_BY_ID_SELECTOR_MODAL_KEY,
+	NEW_AGENT_MENU_ID,
+	providerDisplayNames,
+} from '@/features/ai/chatHub/constants';
 import { useI18n } from '@n8n/i18n';
 
 import type { CredentialsMap } from '../chat.types';
-import CredentialSelectorModal from './CredentialSelectorModal.vue';
-import { useUIStore } from '@/stores/ui.store';
+import { useUIStore } from '@/app/stores/ui.store';
 import { useCredentialsStore } from '@/features/credentials/credentials.store';
-import { useChatStore } from '@/features/ai/chatHub/chat.store';
-import ChatAgentAvatar from '@/features/ai/chatHub/components/ChatAgentAvatar.vue';
+import ChatHubAgentAvatar from '@/features/ai/chatHub/components/ChatHubAgentAvatar.vue';
+import {
+	flattenModel,
+	fromStringToModel,
+	isLlmProviderModel,
+} from '@/features/ai/chatHub/chat.utils';
+import { useTelemetry } from '@n8n/composables/useTelemetry';
+import { useSettingsStore } from '@n8n/stores/settings.store';
+import { getResourcePermissions } from '@n8n/permissions';
+import { useProjectsStore } from '@/features/collaboration/projects/projects.store';
+import ChatHubProviderAvatar from './ChatHubProviderAvatar.vue';
+import { applySearch, buildModelSelectorMenuItems } from '../model-selector.utils';
 
-const props = withDefaults(
-	defineProps<{
-		selectedModel: ChatHubConversationModel | null;
-		includeCustomAgents?: boolean;
-		credentials: CredentialsMap;
-	}>(),
-	{
-		includeCustomAgents: true,
-	},
-);
+const {
+	selectedAgent,
+	includeCustomAgents = true,
+	credentials,
+	showBorder = true,
+	warnMissingCredentials = false,
+	agents,
+	isLoading,
+	stacked = false,
+} = defineProps<{
+	selectedAgent: ChatModelDto | null;
+	includeCustomAgents?: boolean;
+	credentials: CredentialsMap | null;
+	showBorder?: boolean;
+	warnMissingCredentials?: boolean;
+	agents: ChatModelsResponse;
+	isLoading: boolean;
+	stacked?: boolean;
+}>();
 
 const emit = defineEmits<{
 	change: [ChatHubConversationModel];
-	createAgent: [];
-	selectCredential: [provider: ChatHubProvider, credentialId: string];
+	createCustomAgent: [];
+	selectCredential: [provider: ChatHubProvider, credentialId: string | null];
 }>();
 
-function handleSelectCredentials(provider: ChatHubProvider, id: string) {
+function handleSelectCredentials(provider: ChatHubProvider, id: string | null) {
 	emit('selectCredential', provider, id);
 }
 
-const chatStore = useChatStore();
+function handleSelectModelById(provider: ChatHubLLMProvider, modelId: string) {
+	emit('change', { provider, model: modelId });
+}
+
 const i18n = useI18n();
 const dropdownRef = useTemplateRef('dropdownRef');
-const credentialSelectorProvider = ref<Exclude<ChatHubProvider, 'n8n' | 'custom-agent'> | null>(
-	null,
-);
 const uiStore = useUIStore();
+const settingStore = useSettingsStore();
 const credentialsStore = useCredentialsStore();
+const projectStore = useProjectsStore();
+const telemetry = useTelemetry();
+
+const searchQuery = ref('');
 
 const credentialsName = computed(() =>
-	props.selectedModel
-		? credentialsStore.getCredentialById(props.credentials[props.selectedModel.provider] ?? '')
-				?.name
+	selectedAgent
+		? credentialsStore.getCredentialById(credentials?.[selectedAgent.model.provider] ?? '')?.name
 		: undefined,
 );
 
-const menu = computed(() => {
-	const agents = chatStore.models?.['custom-agent'].models;
-	const agentOptions = (agents ?? [])
-		.filter((model) => 'agentId' in model)
-		.map<ComponentProps<typeof N8nNavigationDropdown>['menu'][number]>((agent) => ({
-			id: `agent::${agent.agentId}`,
-			title: agent.name,
-			disabled: false,
-		}));
+const isCredentialsRequired = computed(() => isLlmProviderModel(selectedAgent?.model));
+const isCredentialsMissing = computed(
+	() =>
+		warnMissingCredentials &&
+		isCredentialsRequired.value &&
+		selectedAgent?.model.provider &&
+		!credentials?.[selectedAgent?.model.provider],
+);
 
-	const agentMenu: ComponentProps<typeof N8nNavigationDropdown>['menu'][number] = {
-		id: 'custom-agents',
-		title: i18n.baseText('chatHub.agent.customAgents'),
-		icon: 'robot',
-		iconSize: 'large',
-		iconMargin: false,
-		submenu: [
-			...agentOptions,
-			...(agentOptions.length > 0 ? [{ isDivider: true as const, id: 'divider' }] : []),
-			{
-				id: 'agent::new',
-				icon: 'plus',
-				title: i18n.baseText('chatHub.agent.newAgent'),
-				disabled: false,
-			},
-		],
-	};
+const menu = computed(() =>
+	buildModelSelectorMenuItems(agents, {
+		includeCustomAgents,
+		isLoading,
+		i18n,
+		settings: settingStore.moduleSettings?.['chat-hub']?.providers ?? {},
+		credentials,
+	}),
+);
 
-	const providerMenus = chatHubProviderSchema.options
-		.filter(
-			(provider) =>
-				provider !== 'custom-agent' && (!props.includeCustomAgents ? provider !== 'n8n' : true),
-		) // hide n8n agent for now
-		.map((provider) => {
-			const models = chatStore.models?.[provider].models ?? [];
-			const error = chatStore.models?.[provider].error;
+const filteredMenu = computed(() => applySearch(menu.value, searchQuery.value, i18n));
 
-			const modelOptions =
-				models.length > 0
-					? models
-							.filter((model) => model.provider !== 'custom-agent')
-							.map<ComponentProps<typeof N8nNavigationDropdown>['menu'][number]>((model) => {
-								const identifier = model.provider === 'n8n' ? model.workflowId : model.model;
+const selectedLabel = computed(
+	() => selectedAgent?.name ?? i18n.baseText('chatHub.models.selector.defaultLabel'),
+);
 
-								return {
-									id: `${provider}::${identifier}`,
-									title: model.name,
-									disabled: false,
-								};
-							})
-					: error
-						? [{ id: `${provider}::error`, value: null, disabled: true, title: error }]
-						: [];
-
-			const submenu = modelOptions.concat([
-				...(provider !== 'n8n' && modelOptions.length > 0
-					? [{ isDivider: true as const, id: 'divider' }]
-					: []),
-			]);
-
-			if (provider !== 'n8n') {
-				submenu.push({
-					id: `${provider}::configure`,
-					icon: 'settings',
-					title: 'Configure credentials...',
-					disabled: false,
-				});
-			}
-
-			return {
-				id: provider,
-				title: providerDisplayNames[provider],
-				submenu,
-			};
-		});
-
-	return props.includeCustomAgents ? [agentMenu, ...providerMenus] : providerMenus;
-});
-
-const selectedLabel = computed(() => {
-	if (!props.selectedModel) return 'Select model';
-	return props.selectedModel.name;
+const canCreateCredentials = computed(() => {
+	return getResourcePermissions(projectStore.personalProject?.scopes).credential.create;
 });
 
 function openCredentialsSelectorOrCreate(provider: ChatHubLLMProvider) {
 	const credentialType = PROVIDER_CREDENTIAL_TYPE_MAP[provider];
 	const existingCredentials = credentialsStore.getCredentialsByType(credentialType);
 
-	if (existingCredentials.length === 0) {
-		uiStore.openNewCredential(credentialType);
+	if (existingCredentials.length === 0 && canCreateCredentials.value) {
+		uiStore.openNewCredential(
+			credentialType,
+			false,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			stacked ? { appendToBody: true } : {},
+		);
 		return;
 	}
 
-	credentialSelectorProvider.value = provider;
-	uiStore.openModal('chatCredentialSelector');
+	uiStore.openModalWithData({
+		name: CHAT_CREDENTIAL_SELECTOR_MODAL_KEY,
+		data: {
+			credentialType,
+			displayName: providerDisplayNames[provider],
+			initialValue: credentials?.[provider] ?? null,
+			onSelect: (credentialId: string | null) => handleSelectCredentials(provider, credentialId),
+			...(stacked ? { appendToBody: true } : {}),
+		},
+	});
+}
+
+function openModelByIdSelector(provider: ChatHubLLMProvider) {
+	uiStore.openModalWithData({
+		name: CHAT_MODEL_BY_ID_SELECTOR_MODAL_KEY,
+		data: {
+			provider,
+			initialValue: null,
+			onSelect: handleSelectModelById,
+			...(stacked ? { stacked: true } : {}),
+		},
+	});
 }
 
 function onSelect(id: string) {
-	// Format is "provider::model" or "agent::id"
-	const [type, value] = id.split('::');
-
-	if (type === 'agent') {
-		if (value === 'new') {
-			emit('createAgent');
-		} else {
-			const agents = chatStore.models?.['custom-agent'].models;
-			const selected = agents?.find((agent) => 'agentId' in agent && agent.agentId === value);
-
-			if (selected) {
-				emit('change', selected);
-			}
-		}
+	if (id === NEW_AGENT_MENU_ID) {
+		emit('createCustomAgent');
 		return;
 	}
 
-	// Format is "provider::identifier", where identifier is either "configure", model name, or workflow ID for n8n
-	const [provider, identifier] = id.split('::');
-	const parsedProvider = chatHubProviderSchema.safeParse(provider).data;
+	const [, identifier] = id.split('::');
+	const parsedModel = fromStringToModel(id);
 
-	if (!parsedProvider) {
+	if (!parsedModel) {
 		return;
 	}
 
-	if (identifier === 'configure' && parsedProvider !== 'n8n' && parsedProvider !== 'custom-agent') {
-		openCredentialsSelectorOrCreate(parsedProvider);
+	if (identifier === 'configure' && isLlmProviderModel(parsedModel)) {
+		openCredentialsSelectorOrCreate(parsedModel.provider);
 		return;
 	}
 
-	const model = parsedProvider === 'n8n' ? null : identifier;
-	const workflowId = parsedProvider === 'n8n' ? identifier : null;
-	const selected = chatStore.models?.[parsedProvider].models
-		.filter((m) => m.provider !== 'custom-agent')
-		.find((m) => (m.provider === 'n8n' ? m.workflowId === workflowId : m.model === model));
-
-	if (!selected) {
+	if (identifier === 'add-model' && isLlmProviderModel(parsedModel)) {
+		openModelByIdSelector(parsedModel.provider);
 		return;
 	}
 
-	emit('change', selected);
+	telemetry.track('User selected model or agent', {
+		...flattenModel(parsedModel),
+		is_custom: parsedModel.provider === 'custom-agent',
+	});
+
+	emit('change', parsedModel);
 }
 
-function handleCreateNewCredential(provider: ChatHubLLMProvider) {
-	uiStore.openNewCredential(PROVIDER_CREDENTIAL_TYPE_MAP[provider]);
+function handleSearch(query: string) {
+	searchQuery.value = query.toLowerCase();
 }
-
-onClickOutside(
-	computed(() => dropdownRef.value?.$el),
-	() => dropdownRef.value?.close(),
-);
-
-// Reload models when credentials are updated
-// TODO: fix duplicate requests
-watch(
-	() => props.credentials,
-	(credentials) => {
-		void chatStore.fetchChatModels(credentials);
-	},
-	{ immediate: true },
-);
 
 defineExpose({
 	open: () => dropdownRef.value?.open(),
+	openCredentialSelector: (provider: ChatHubLLMProvider) =>
+		openCredentialsSelectorOrCreate(provider),
 });
 </script>
 
 <template>
-	<N8nNavigationDropdown ref="dropdownRef" :menu="menu" @select="onSelect">
-		<template #item-icon="{ item }">
-			<CredentialIcon
-				v-if="item.id in PROVIDER_CREDENTIAL_TYPE_MAP"
-				:credential-type-name="PROVIDER_CREDENTIAL_TYPE_MAP[item.id as ChatHubLLMProvider]"
-				:size="16"
-				:class="$style.menuIcon"
-			/>
-			<N8nAvatar
-				v-else-if="item.id.startsWith('agent::') && item.id !== 'agent::new'"
-				:class="$style.avatarIcon"
-				:first-name="item.title"
-				size="xsmall"
+	<N8nAiModelSelectorDropdown
+		ref="dropdownRef"
+		:items="filteredMenu"
+		:is-loading="isLoading"
+		:selected-label="selectedLabel"
+		:selected-credential-name="credentialsName"
+		:credentials-missing="isCredentialsMissing"
+		:no-match-label="i18n.baseText('chatHub.models.selector.noMatch')"
+		:show-border="showBorder"
+		data-test-id="chat-model-selector"
+		credential-data-test-id="chat-model-selector-credential"
+		@search="handleSearch"
+		@select="onSelect"
+	>
+		<template #trigger-leading="{ ui }">
+			<ChatHubAgentAvatar
+				:agent="selectedAgent"
+				:size="credentialsName || !isCredentialsRequired ? 'md' : 'sm'"
+				:class="ui.class"
 			/>
 		</template>
 
-		<N8nButton :class="$style.dropdownButton" type="secondary" text>
-			<CredentialSelectorModal
-				v-if="credentialSelectorProvider"
-				:key="credentialSelectorProvider"
-				:provider="credentialSelectorProvider"
-				:initial-value="credentials[credentialSelectorProvider] ?? null"
-				@select="handleSelectCredentials"
-				@create-new="handleCreateNewCredential"
+		<template #item-leading="{ item, ui }">
+			<ChatHubProviderAvatar
+				v-if="item.data?.provider"
+				:provider="item.data?.provider"
+				:icon="item.icon"
+				:class="ui.class"
 			/>
-
-			<ChatAgentAvatar
-				v-if="selectedModel"
-				:model="selectedModel"
-				:size="credentialsName ? 'md' : 'sm'"
-				:class="$style.icon"
-			/>
-			<div :class="$style.selected">
-				<div>
-					{{ selectedLabel }}
-				</div>
-				<N8nText v-if="credentialsName" size="xsmall" color="text-light">
-					{{ credentialsName }}
-				</N8nText>
-			</div>
-			<N8nIcon icon="chevron-down" size="medium" />
-		</N8nButton>
-	</N8nNavigationDropdown>
+		</template>
+	</N8nAiModelSelectorDropdown>
 </template>
-
-<style lang="scss" module>
-.dropdownButton {
-	display: flex;
-	align-items: center;
-	gap: var(--spacing--xs);
-
-	/* disable underline */
-	text-decoration: none !important;
-}
-
-.selected {
-	display: flex;
-	flex-direction: column;
-	align-items: start;
-	gap: var(--spacing--4xs);
-	max-width: 200px;
-
-	& > div {
-		max-width: 100%;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-}
-
-.icon {
-	flex-shrink: 0;
-	margin-block: -4px;
-}
-
-.menuIcon {
-	flex-shrink: 0;
-}
-
-.avatarIcon {
-	margin-right: var(--spacing--2xs);
-}
-</style>

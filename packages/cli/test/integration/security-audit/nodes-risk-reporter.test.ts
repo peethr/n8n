@@ -1,8 +1,8 @@
 import { testDb, mockInstance } from '@n8n/backend-test-utils';
 import { WorkflowRepository } from '@n8n/db';
 import { Container } from '@n8n/di';
-import { mock } from 'jest-mock-extended';
 import { v4 as uuid } from 'uuid';
+import { mock } from 'vitest-mock-extended';
 
 import { LoadNodesAndCredentials } from '@/load-nodes-and-credentials';
 import { CommunityPackagesService } from '@/modules/community-packages/community-packages.service';
@@ -35,11 +35,11 @@ beforeEach(async () => {
 
 afterAll(async () => {
 	await testDb.terminate();
-	jest.resetAllMocks();
+	vi.resetAllMocks();
 });
 
 test('should report risky official nodes', async () => {
-	packagesRepository.find.mockResolvedValue(MOCK_PACKAGE);
+	packagesRepository.findAllWithInstalledNodes.mockResolvedValue(MOCK_PACKAGE);
 	const map = [...OFFICIAL_RISKY_NODE_TYPES].reduce<{ [nodeType: string]: string }>((acc, cur) => {
 		return (acc[cur] = uuid()), acc;
 	}, {});
@@ -49,6 +49,7 @@ test('should report risky official nodes', async () => {
 			name: 'My Test Workflow',
 			active: false,
 			connections: {},
+			versionId: uuid(),
 			nodes: [
 				{
 					id: nodeId,
@@ -84,7 +85,7 @@ test('should report risky official nodes', async () => {
 });
 
 test('should not report non-risky official nodes', async () => {
-	packagesRepository.find.mockResolvedValue(MOCK_PACKAGE);
+	packagesRepository.findAllWithInstalledNodes.mockResolvedValue(MOCK_PACKAGE);
 	await saveManualTriggerWorkflow();
 
 	const testAudit = await securityAuditService.run(['nodes']);
@@ -101,7 +102,7 @@ test('should not report non-risky official nodes', async () => {
 });
 
 test('should report community nodes', async () => {
-	packagesRepository.find.mockResolvedValue(MOCK_PACKAGE);
+	packagesRepository.findAllWithInstalledNodes.mockResolvedValue(MOCK_PACKAGE);
 
 	const testAudit = await securityAuditService.run(['nodes']);
 

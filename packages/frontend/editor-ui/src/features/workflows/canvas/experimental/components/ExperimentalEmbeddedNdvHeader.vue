@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import NodeIcon from '@/components/NodeIcon.vue';
+import NodeIcon from '@/app/components/NodeIcon.vue';
 import NodeSettingsTabs from '@/features/ndv/settings/components/NodeSettingsTabs.vue';
 import type { INode, INodeTypeDescription } from 'n8n-workflow';
-import type { NodeSettingsTab } from '@/types/nodeSettings';
+import type { NodeSettingsTab } from '@/app/types/nodeSettings';
 
 import { N8nInlineTextEdit, N8nText } from '@n8n/design-system';
 defineProps<{
@@ -16,6 +16,7 @@ defineProps<{
 	includeAction: boolean;
 	includeCredential: boolean;
 	hasCredentialIssue?: boolean;
+	hideTabs?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -44,13 +45,12 @@ defineSlots<{ actions?: {} }>();
 			</N8nText>
 			<slot name="actions" />
 		</div>
-		<div :class="$style.tabsContainer">
+		<div v-if="!hideTabs" :class="$style.tabsContainer">
 			<NodeSettingsTabs
 				:class="extraTabsClassName"
 				:model-value="selectedTab"
 				:node-type="nodeType"
 				:push-ref="pushRef"
-				tabs-variant="modern"
 				compact
 				:include-action="includeAction"
 				:include-credential="includeCredential"

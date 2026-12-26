@@ -1,13 +1,7 @@
 {
     "type": "object",
     "properties": {
-        "@odata.context": {
-            "type": "string"
-        },
-        "@odata.mediaContentType": {
-            "type": "string"
-        },
-        "@odata.type": {
+        "contentType": {
             "type": "string"
         },
         "id": {
@@ -26,5 +20,5 @@
             "type": "integer"
         }
     },
-    "version": 6
+    "version": 10
 }
